@@ -10,8 +10,13 @@ import android.content.DialogInterface
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.location.LocationManager
 import android.media.AudioManager
 import android.media.ToneGenerator
@@ -21,13 +26,17 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -46,15 +55,12 @@ class MainActivity : Activity(), ObdListener {
     companion object {
         private const val REQ_PERMS = 1
         private const val PRICE_REFRESH_MS = 3 * 60 * 60 * 1000L
+        /** Below this width (e.g. split screen next to CarPlay) the compact layout is used. */
+        private const val COMPACT_BELOW_DP = 760
         private val PROFILES = listOf(
             Profile("VW Bora 1.4 16V (APE)", 1.390),
             Profile("Skoda Octavia 1U 1.6", 1.595),
         )
-        private val GREEN = Color.rgb(76, 217, 100)
-        private val YELLOW = Color.rgb(255, 204, 0)
-        private val RED = Color.rgb(255, 69, 58)
-        private val GREY = Color.rgb(150, 150, 160)
-        private val BG = Color.rgb(14, 14, 18)
     }
 
     private val ui = Handler(Looper.getMainLooper())
@@ -67,6 +73,7 @@ class MainActivity : Activity(), ObdListener {
     private var prices = PriceHistory()
     private val smoothPer100 = Smoother()
     private val smoothLph = Smoother()
+    private val graphData = GraphData()
     private var lastSampleMs = 0L
     private var lastGraphMs = 0L
     private var samplesSinceSave = 0
@@ -80,23 +87,33 @@ class MainActivity : Activity(), ObdListener {
     private var lastAlarm: String? = null
     private var dtcDialog: AlertDialog? = null
     private var tone: ToneGenerator? = null
+    private var compact: Boolean? = null
+    private lateinit var root: FrameLayout
 
+    // Views are created once and re-parented when switching between wide and compact layout.
+    private lateinit var statusDot: View
+    private lateinit var status: TextView
+    private lateinit var profileText: TextView
+    private lateinit var priceText: TextView
     private lateinit var bigValue: TextView
     private lateinit var bigUnit: TextView
+    private lateinit var segments: SegmentBar
+    private lateinit var scaleMax: TextView
+    private lateinit var graph: GraphView
     private lateinit var tipText: TextView
     private lateinit var warnText: TextView
-    private lateinit var bar: BarView
-    private lateinit var graph: GraphView
     private lateinit var tripAvg: TextView
-    private lateinit var tripInfo: TextView
+    private lateinit var tripKm: TextView
+    private lateinit var tripL: TextView
+    private lateinit var tripCost: TextView
     private lateinit var rangeText: TextView
-    private lateinit var priceText: TextView
-    private lateinit var rpmText: TextView
+    private lateinit var rangeSub: TextView
+    private lateinit var fuelBar: FillBar
     private lateinit var speedText: TextView
+    private lateinit var rpmText: TextView
     private lateinit var coolantText: TextView
     private lateinit var voltText: TextView
-    private lateinit var status: TextView
-    private lateinit var demoButton: Button
+    private var demoButton: View? = null
 
     private val isDemo get() = source is DemoSource
     private val trip get() = if (isDemo) demoTrip else realTrip
@@ -135,7 +152,11 @@ class MainActivity : Activity(), ObdListener {
             null
         }
 
-        setContentView(buildUi())
+        createViews()
+        root = FrameLayout(this).apply { setBackgroundColor(Theme.BG) }
+        setContentView(root)
+        applyLayout(resources.configuration.screenWidthDp)
+
         realTrip.checkTimeout(System.currentTimeMillis())?.let { tripFinished(it) }
         updateTrip()
         updatePriceText()
@@ -148,6 +169,11 @@ class MainActivity : Activity(), ObdListener {
         }
         ui.postDelayed(ticker, 5000)
         ui.postDelayed(priceRefresher, 3000)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyLayout(newConfig.screenWidthDp)
     }
 
     override fun onPause() {
@@ -215,8 +241,14 @@ class MainActivity : Activity(), ObdListener {
         smoothPer100.reset()
         smoothLph.reset()
         if (s is DemoSource) demoTrip = TripTracker()
-        demoButton.text = if (s is DemoSource) "Demo aus" else "Demo"
+        updateDemoButton()
         s.start()
+    }
+
+    private fun stopSource() {
+        source?.shutdown()
+        source = null
+        updateDemoButton()
     }
 
     private fun btAdapter(): BluetoothAdapter? =
@@ -230,14 +262,12 @@ class MainActivity : Activity(), ObdListener {
         }
         val bt = btAdapter()
         if (bt == null) {
-            source?.shutdown(); source = null
-            demoButton.text = "Demo"
+            stopSource()
             setStatus("Dieses Gerät hat kein Bluetooth", false)
             return
         }
         if (!bt.isEnabled) {
-            source?.shutdown(); source = null
-            demoButton.text = "Demo"
+            stopSource()
             setStatus("Bluetooth ist aus – einschalten und „Adapter“ tippen", false)
             return
         }
@@ -302,7 +332,7 @@ class MainActivity : Activity(), ObdListener {
 
     private fun setStatus(text: String, ok: Boolean) {
         status.text = text
-        status.setTextColor(if (ok) GREEN else YELLOW)
+        (statusDot.background as? GradientDrawable)?.setColor(if (ok) Theme.GREEN else Theme.AMBER)
     }
 
     private fun currentPrice(): Double =
@@ -314,30 +344,32 @@ class MainActivity : Activity(), ObdListener {
         val dt = if (lastSampleMs == 0L) 0.0 else (now - lastSampleMs) / 1000.0
         lastSampleMs = now
 
-        rpmText.text = s.rpm?.let { "${it.toInt()} U/min" } ?: "– U/min"
-        speedText.text = s.speedKmh?.let { "${it.toInt()} km/h" } ?: "– km/h"
-        coolantText.text = s.coolantC?.let { "Wasser ${it.toInt()} °C" } ?: "Wasser – °C"
+        speedText.text = s.speedKmh?.let { "${it.toInt()}" } ?: "–"
+        rpmText.text = s.rpm?.let { "${it.toInt()}" } ?: "–"
+        coolantText.text = s.coolantC?.let { "${it.toInt()}" } ?: "–"
         coolantText.setTextColor(
             when {
-                s.coolantC == null -> GREY
-                s.coolantC >= 105 -> RED
-                s.coolantC < 70 -> YELLOW
-                else -> Color.WHITE
+                s.coolantC == null -> Theme.MUTED
+                s.coolantC >= 105 -> Theme.RED
+                s.coolantC < 70 -> Theme.AMBER
+                else -> Theme.TEXT
             },
         )
-        voltText.text = s.voltage?.let { "${fmt(it)} V" } ?: "– V"
+        voltText.text = s.voltage?.let { fmt(it) } ?: "–"
         voltText.setTextColor(
             when {
-                s.voltage == null -> GREY
-                s.rpm != null && s.rpm > 500 && s.voltage < 13.0 -> RED
-                else -> Color.WHITE
+                s.voltage == null -> Theme.MUTED
+                s.rpm != null && s.rpm > 500 && s.voltage < 13.0 -> Theme.RED
+                else -> Theme.TEXT
             },
         )
         showWarning(Advisor.warning(s))
 
         val lph = calc.litersPerHour(s)
         val fuelCut = calc.isFuelCut(s)
-        tipText.text = Advisor.tip(s, fuelCut) ?: " "
+        val tip = Advisor.tip(s, fuelCut)
+        tipText.text = tip ?: ""
+        tipText.visibility = if (tip == null) View.INVISIBLE else View.VISIBLE
 
         trip.update(now, s.rpm, lph, s.speedKmh, dt, currentPrice())?.let { tripFinished(it) }
         if (!isDemo && lph != null && dt > 0 && dt <= 10) {
@@ -357,28 +389,26 @@ class MainActivity : Activity(), ObdListener {
             val v = smoothPer100.next(per100)
             graphValue = v
             bigValue.text = fmt(v)
+            bigValue.setTextColor(Theme.zone(v))
             bigUnit.text = "l/100 km"
-            bar.max = 20.0
-            bar.value = v
-            val c = when {
-                v < 6.5 -> GREEN
-                v < 10.0 -> YELLOW
-                else -> RED
-            }
-            bigValue.setTextColor(c)
-            bar.barColor = c
+            segments.max = 20.0
+            segments.moving = true
+            segments.value = v
+            scaleMax.text = "20"
         } else {
             smoothPer100.reset()
             val v = smoothLph.next(lph)
             bigValue.text = fmt(v)
-            bigUnit.text = "l/h (Stand)"
-            bar.max = 4.0
-            bar.value = v
-            bigValue.setTextColor(Color.WHITE)
-            bar.barColor = GREY
+            bigValue.setTextColor(Theme.TEXT)
+            bigUnit.text = "l/h im Stand"
+            segments.max = 4.0
+            segments.moving = false
+            segments.value = v
+            scaleMax.text = "4 l/h"
         }
         if (now - lastGraphMs >= 1000) {
-            graph.push(graphValue)
+            graphData.push(graphValue)
+            graph.refresh()
             lastGraphMs = now
         }
 
@@ -389,49 +419,59 @@ class MainActivity : Activity(), ObdListener {
         updateTrip()
     }
 
+    private fun pill(color: Int) = GradientDrawable().apply {
+        cornerRadius = dp(999).toFloat()
+        setColor(color)
+    }
+
     private fun showWarning(a: Advice?) {
         if (a == null) {
-            warnText.text = " "
-            warnText.setBackgroundColor(Color.TRANSPARENT)
+            warnText.visibility = if (compact == true) View.GONE else View.INVISIBLE
             lastAlarm = null
             return
         }
+        warnText.visibility = View.VISIBLE
         warnText.text = a.text
-        when (a.level) {
-            Level.ALARM -> {
-                warnText.setTextColor(Color.WHITE)
-                warnText.setBackgroundColor(RED)
-                if (lastAlarm != a.text) tone?.startTone(ToneGenerator.TONE_PROP_BEEP2, 600)
-                lastAlarm = a.text
-            }
-            Level.WARN -> {
-                warnText.setTextColor(Color.BLACK)
-                warnText.setBackgroundColor(YELLOW)
-                lastAlarm = null
-            }
-            Level.INFO -> {
-                warnText.setTextColor(YELLOW)
-                warnText.setBackgroundColor(Color.TRANSPARENT)
-                lastAlarm = null
-            }
+        val (fg, bg) = when (a.level) {
+            Level.ALARM -> Pair(Color.WHITE, Theme.ALARM_BG)
+            Level.WARN -> Pair(Color.BLACK, Theme.AMBER)
+            Level.INFO -> Pair(Theme.AMBER, Color.argb(31, 251, 191, 36))
+        }
+        warnText.setTextColor(fg)
+        warnText.background = pill(bg)
+        warnText.compoundDrawablesRelative[0]?.setTint(fg)
+        if (a.level == Level.ALARM) {
+            if (lastAlarm != a.text) tone?.startTone(ToneGenerator.TONE_PROP_BEEP2, 600)
+            lastAlarm = a.text
+        } else {
+            lastAlarm = null
         }
     }
 
     private fun updateTrip() {
         val t = trip
         if (t.active) {
-            tripAvg.text = t.avgPer100?.let { "Ø ${fmt(it)} l/100 km" } ?: "Ø – l/100 km"
-            tripInfo.text = "${fmt(t.km)} km · ${fmt(t.liters, 2)} l · ${fmt(t.cost, 2)} €"
+            tripAvg.text = t.avgPer100?.let { fmt(it) } ?: "–"
+            tripKm.text = fmt(t.km)
+            tripL.text = fmt(t.liters, 2)
+            tripCost.text = "${fmt(t.cost, 2)} €"
         } else {
-            tripAvg.text = "Ø – l/100 km"
-            tripInfo.text = "noch keine Fahrt"
+            tripAvg.text = "–"
+            tripKm.text = "–"
+            tripL.text = "–"
+            tripCost.text = "–"
         }
         val fallback = TripStats.summarize(store.load()).avgPer100 ?: 7.0
         val range = tank.rangeKm(fallback)
-        rangeText.text = if (range != null) {
-            "Reichweite ~${range.toInt()} km (${fmt(tank.restL ?: 0.0, 0)} l)"
+        val rest = tank.restL
+        if (range != null && rest != null) {
+            rangeText.text = "~${range.toInt()} km"
+            rangeSub.text = " · ${fmt(rest, 0)} l im Tank"
+            fuelBar.fraction = rest / tank.tankSizeL
         } else {
-            "Reichweite: nach Volltanken „Tanken“ tippen"
+            rangeText.text = "–"
+            rangeSub.text = " nach Volltanken „Tanken“ tippen"
+            fuelBar.fraction = 0.0
         }
     }
 
@@ -499,8 +539,8 @@ class MainActivity : Activity(), ObdListener {
         val weekly = prices.weeklyAverage(today)
         priceText.text = when {
             !autoPrice -> "E5 ${fmt(manualPrice, 3)} € (manuell)"
-            weekly != null -> "E5 Ø 7 Tage ${fmt(weekly, 3)} € (${prices.daysWithData(today)} Tage)"
-            else -> "E5 ${fmt(manualPrice, 3)} € (manuell – $priceInfo)"
+            weekly != null -> "E5 Ø 7 Tage ${fmt(weekly, 3)} €"
+            else -> "E5 ${fmt(manualPrice, 3)} € (manuell)"
         }
     }
 
@@ -722,6 +762,7 @@ class MainActivity : Activity(), ObdListener {
                 num(tankSize)?.takeIf { it in 20.0..150.0 }?.let { tank.tankSizeL = it }
                 num(cal)?.takeIf { it in 0.5..1.5 }?.let { calc.calibration = it }
                 calc.displacementL = PROFILES[profileIndex].displacementL
+                profileText.text = PROFILES[profileIndex].name
                 prefs.edit()
                     .putInt("profile", profileIndex)
                     .putBoolean("autoPrice", autoPrice)
@@ -737,108 +778,352 @@ class MainActivity : Activity(), ObdListener {
             .show()
     }
 
+
     // ---------- Layout (code only, no XML) ----------
 
     private fun dp(v: Int) =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
-    private fun text(sizeSp: Float, color: Int = Color.WHITE, bold: Boolean = false) = TextView(this).apply {
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
-        setTextColor(color)
-        if (bold) typeface = Typeface.DEFAULT_BOLD
+    private val numFont: Typeface by lazy { Typeface.create("sans-serif-condensed", Typeface.BOLD) }
+
+    private fun <T : View> T.detached(): T {
+        (parent as? ViewGroup)?.removeView(this)
+        return this
     }
 
-    private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
-        text = label
-        isAllCaps = false
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-        setOnClickListener { onClick() }
-    }
-
-    private fun buildUi(): View {
-        bigValue = text(110f, Color.WHITE, bold = true).apply {
-            text = "–"
+    private fun text(sizeSp: Float, color: Int = Theme.TEXT, num: Boolean = false, bold: Boolean = false) =
+        TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+            setTextColor(color)
             includeFontPadding = false
+            when {
+                num -> typeface = numFont
+                bold -> typeface = Typeface.DEFAULT_BOLD
+            }
         }
-        bigUnit = text(28f, GREY).apply { text = "l/100 km" }
-        tipText = text(19f, GREEN).apply { text = " " }
-        warnText = text(19f, YELLOW, bold = true).apply {
-            text = " "
-            setPadding(dp(8), dp(2), dp(8), dp(2))
-        }
-        bar = BarView(this)
-        graph = GraphView(this)
-        tripAvg = text(30f, Color.WHITE, bold = true)
-        tripInfo = text(20f, GREY)
-        rangeText = text(20f, Color.WHITE)
-        priceText = text(16f, GREY)
-        rpmText = text(24f).apply { text = "– U/min" }
-        speedText = text(24f).apply { text = "– km/h" }
-        coolantText = text(24f).apply { text = "Wasser – °C" }
-        voltText = text(24f).apply { text = "– V" }
-        status = text(15f, YELLOW).apply { text = "Starte …" }
 
-        val left = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(text(20f, GREY).apply { text = "Momentanverbrauch" })
+    private fun caption(label: String, sizeSp: Float = 12f) = text(sizeSp, Theme.MUTED, bold = true).apply {
+        text = label.uppercase(Locale.GERMANY)
+        letterSpacing = 0.12f
+    }
+
+    private fun cardBg(radiusDp: Int = 16, color: Int = Theme.CARD) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radiusDp).toFloat()
+        setStroke(dp(1), Theme.BORDER)
+    }
+
+    private fun card(vertical: Boolean = true, padH: Int = 16, padV: Int = 12, radius: Int = 16) =
+        LinearLayout(this).apply {
+            orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            background = cardBg(radius)
+            setPadding(dp(padH), dp(padV), dp(padH), dp(padV))
+        }
+
+    private fun icon(res: Int, color: Int = Theme.TEXT, sizeDp: Int = 20): Drawable =
+        getDrawable(res)!!.mutate().apply {
+            setTint(color)
+            setBounds(0, 0, dp(sizeDp), dp(sizeDp))
+        }
+
+    private fun ripple(radiusDp: Int = 12) =
+        RippleDrawable(ColorStateList.valueOf(Color.argb(50, 255, 255, 255)), cardBg(radiusDp), null)
+
+    /** Big touch button with icon; in compact mode icon only. */
+    private fun navButton(iconRes: Int, label: String, iconOnly: Boolean, onClick: () -> Unit): View {
+        val v: View = if (iconOnly) {
+            ImageButton(this).apply {
+                setImageDrawable(icon(iconRes, sizeDp = 22))
+                contentDescription = label
+                scaleType = android.widget.ImageView.ScaleType.CENTER
+            }
+        } else {
+            Button(this).apply {
+                text = label
+                isAllCaps = false
+                setTextColor(Theme.TEXT)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setCompoundDrawablesRelative(icon(iconRes), null, null, null)
+                compoundDrawablePadding = dp(8)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), 0, dp(12), 0)
+                stateListAnimator = null
+            }
+        }
+        v.background = ripple()
+        v.minimumHeight = dp(48)
+        v.setOnClickListener { onClick() }
+        return v
+    }
+
+    private fun updateDemoButton() {
+        val b = demoButton ?: return
+        val label = if (isDemo) "Demo aus" else "Demo"
+        val res = if (isDemo) R.drawable.ic_stop else R.drawable.ic_play
+        when (b) {
+            is Button -> {
+                b.text = label
+                b.setCompoundDrawablesRelative(icon(res), null, null, null)
+            }
+            is ImageButton -> b.setImageDrawable(icon(res, sizeDp = 22))
+        }
+        b.contentDescription = label
+    }
+
+    private fun lp(w: Int, h: Int, weight: Float = 0f) = LinearLayout.LayoutParams(w, h, weight)
+    private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+    private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+    private fun createViews() {
+        statusDot = View(this).apply { background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Theme.AMBER) } }
+        status = text(15f, Color.rgb(180, 186, 198)).apply {
+            text = "Starte …"
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        profileText = text(15f, Color.rgb(180, 186, 198)).apply { text = PROFILES[profileIndex].name }
+        priceText = text(14f, Theme.TEXT).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(999).toFloat()
+                setColor(Theme.CARD)
+                setStroke(dp(1), Theme.BORDER)
+            }
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+        bigValue = text(100f, Theme.TEXT, num = true).apply { text = "–" }
+        bigUnit = text(24f, Theme.MUTED).apply { text = "l/100 km" }
+        segments = SegmentBar(this)
+        scaleMax = text(12f, Color.rgb(107, 114, 128), num = true).apply { text = "20" }
+        graph = GraphView(this, graphData)
+        tipText = text(16f, Theme.GREEN).apply {
+            setCompoundDrawablesRelative(icon(R.drawable.ic_bulb, Theme.GREEN, 18), null, null, null)
+            compoundDrawablePadding = dp(8)
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.INVISIBLE
+        }
+        warnText = text(14f, Color.WHITE, bold = true).apply {
+            setCompoundDrawablesRelative(icon(R.drawable.ic_alert, Color.WHITE, 16), null, null, null)
+            compoundDrawablePadding = dp(6)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.INVISIBLE
+        }
+        tripAvg = text(26f, num = true).apply { text = "–" }
+        tripKm = text(22f, num = true).apply { text = "–" }
+        tripL = text(22f, num = true).apply { text = "–" }
+        tripCost = text(22f, num = true).apply { text = "–" }
+        rangeText = text(24f, num = true).apply { text = "–" }
+        rangeSub = text(14f, Theme.MUTED)
+        fuelBar = FillBar(this)
+        speedText = text(26f, num = true).apply { text = "–" }
+        rpmText = text(26f, num = true).apply { text = "–" }
+        coolantText = text(26f, num = true).apply { text = "–" }
+        voltText = text(26f, num = true).apply { text = "–" }
+    }
+
+    /** Wide layout for full screen, compact layout for split screen next to CarPlay. */
+    private fun applyLayout(widthDp: Int) {
+        val c = widthDp in 1 until COMPACT_BELOW_DP
+        if (compact == c) return
+        compact = c
+        bigValue.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (c) 76f else 96f)
+        bigUnit.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (c) 20f else 24f)
+        root.removeAllViews()
+        root.addView(if (c) buildCompact() else buildWide())
+        updateDemoButton()
+        if (warnText.visibility != View.VISIBLE) warnText.visibility = if (c) View.GONE else View.INVISIBLE
+    }
+
+    private fun valueWithUnit(value: TextView, unit: String, unitSp: Float = 14f) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.BOTTOM
+        addView(value.detached())
+        addView(text(unitSp, Theme.MUTED).apply {
+            text = " $unit"
+            setPadding(0, 0, 0, dp(2))
+        })
+    }
+
+    private fun tile(label: String, value: TextView, unit: String) = card(padH = 14, padV = 8, radius = 14).apply {
+        addView(caption(label, 11f))
+        addView(valueWithUnit(value, unit), lp(WRAP, WRAP).apply { topMargin = dp(4) })
+    }
+
+    private fun stat(value: TextView, label: String) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(value.detached())
+        addView(text(13f, Theme.MUTED).apply { text = label })
+    }
+
+    private fun scaleRow() = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        val grey = Color.rgb(107, 114, 128)
+        listOf("0", "5", "10", "15").forEach { s ->
+            addView(text(12f, grey, num = true).apply { text = s })
+            addView(View(this@MainActivity), lp(0, 1, 1f))
+        }
+        addView(scaleMax.detached())
+    }
+
+    private fun bigRow() = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.BOTTOM
+        addView(bigValue.detached())
+        addView(bigUnit.detached(), lp(WRAP, WRAP).apply {
+            leftMargin = dp(14)
+            bottomMargin = dp(10)
+        })
+    }
+
+    private fun tripCard(withAvgColumn: Boolean) = card().apply {
+        if (!withAvgColumn) {
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.BOTTOM
-                addView(bigValue)
-                addView(bigUnit.apply { setPadding(dp(16), 0, 0, dp(18)) })
+                addView(caption("Diese Fahrt"), lp(0, WRAP, 1f))
+                addView(valueWithUnit(tripAvg, "l/100 km Ø", 15f))
             })
-            addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(22)).apply {
-                topMargin = dp(6)
+        } else {
+            addView(caption("Diese Fahrt"))
+        }
+        addView(LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            if (withAvgColumn) addView(stat(tripAvg, "Ø l/100 km"), lp(0, WRAP, 1f))
+            addView(stat(tripKm, "km"), lp(0, WRAP, 1f))
+            if (!withAvgColumn) addView(stat(tripL, "Liter"), lp(0, WRAP, 1f))
+            addView(stat(tripCost, "Kosten"), lp(0, WRAP, 1f))
+        }, lp(MATCH, WRAP).apply { topMargin = dp(6) })
+    }
+
+    private fun navRow(iconOnly: Boolean) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        val gap = dp(if (iconOnly) 6 else 10)
+        fun add(v: View, weight: Float = 1f, fixedDp: Int = 0) {
+            val p = if (fixedDp > 0) lp(dp(fixedDp), dp(48)) else lp(0, dp(48), weight)
+            if (childCount > 0) p.leftMargin = gap
+            addView(v, p)
+        }
+        add(navButton(R.drawable.ic_engine, "Fehler", iconOnly) { showDtc() })
+        add(navButton(R.drawable.ic_list, "Fahrten", iconOnly) { showLogbook() })
+        add(navButton(R.drawable.ic_fuel, "Tanken", iconOnly) { showRefuel() })
+        add(navButton(R.drawable.ic_bt, "Adapter", iconOnly) { pickDevice() })
+        demoButton = navButton(R.drawable.ic_play, "Demo", iconOnly) {
+            if (isDemo) startAdapter() else startSource(DemoSource(this@MainActivity))
+        }
+        add(demoButton!!)
+        val settings = navButton(R.drawable.ic_settings, "Einstellungen", true) { showSettings() }
+        if (iconOnly) add(settings) else add(settings, fixedDp = 64)
+    }
+
+    private fun buildWide(): View {
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(statusDot.detached(), lp(dp(10), dp(10)).apply { rightMargin = dp(10) })
+            addView(status.detached(), lp(0, WRAP, 1f))
+            addView(profileText.detached(), lp(WRAP, WRAP).apply { rightMargin = dp(10) })
+            addView(priceText.detached())
+        }
+
+        val hero = card(padH = 20, padV = 16).apply {
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(caption("Momentanverbrauch"), lp(0, WRAP, 1f))
+                addView(warnText.detached(), lp(WRAP, WRAP).apply { leftMargin = dp(12) })
+            }, lp(MATCH, dp(28)))
+            addView(bigRow(), lp(MATCH, WRAP).apply { topMargin = dp(2) })
+            addView(segments.detached(), lp(MATCH, dp(14)).apply { topMargin = dp(6) })
+            addView(scaleRow(), lp(MATCH, WRAP).apply { topMargin = dp(3) })
+            addView(graph.detached(), lp(MATCH, 0, 1f).apply { topMargin = dp(8) })
+            addView(tipText.detached(), lp(MATCH, dp(26)).apply { topMargin = dp(4) })
+        }
+
+        val tiles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            fun row(a: View, b: View) = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(a, lp(0, WRAP, 1f))
+                addView(b, lp(0, WRAP, 1f).apply { leftMargin = dp(10) })
+            }
+            addView(row(tile("Geschwindigkeit", speedText, "km/h"), tile("Drehzahl", rpmText, "U/min")))
+            addView(
+                row(tile("Kühlwasser", coolantText, "°C"), tile("Batterie", voltText, "V")),
+                lp(MATCH, WRAP).apply { topMargin = dp(10) },
+            )
+        }
+
+        val range = card(padV = 10).apply {
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.BOTTOM
+                addView(caption("Reichweite"), lp(0, WRAP, 1f))
+                addView(rangeText.detached())
+                addView(rangeSub.detached(), lp(WRAP, WRAP).apply { bottomMargin = dp(2) })
             })
-            addView(graph, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                topMargin = dp(8)
-            })
-            addView(tipText)
-            addView(warnText)
+            addView(fuelBar.detached(), lp(MATCH, dp(8)).apply { topMargin = dp(8) })
         }
 
         val right = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(32), 0, 0, 0)
-            addView(text(17f, GREY).apply { text = "Diese Fahrt" })
-            addView(tripAvg)
-            addView(tripInfo)
-            addView(rangeText.apply { setPadding(0, dp(10), 0, 0) })
-            addView(priceText.apply { setPadding(0, 0, 0, dp(14)) })
-            addView(speedText)
-            addView(rpmText)
-            addView(coolantText)
-            addView(voltText)
+            addView(tripCard(withAvgColumn = false))
+            addView(tiles, lp(MATCH, WRAP).apply { topMargin = dp(10) })
+            addView(range, lp(MATCH, WRAP).apply { topMargin = dp(10) })
         }
 
         val main = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(left, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 2f))
-            addView(right, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
-        }
-
-        demoButton = button("Demo") {
-            if (isDemo) startAdapter() else startSource(DemoSource(this))
-        }
-
-        val bottom = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(status, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(button("Fehler") { showDtc() })
-            addView(button("Fahrten") { showLogbook() })
-            addView(button("Tanken") { showRefuel() })
-            addView(button("Adapter") { pickDevice() })
-            addView(demoButton)
-            addView(button("⚙") { showSettings() })
+            addView(hero, lp(0, MATCH, 1.55f))
+            addView(right, lp(0, MATCH, 1f).apply { leftMargin = dp(16) })
         }
 
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(BG)
-            setPadding(dp(28), dp(16), dp(20), dp(8))
-            addView(main, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-            addView(bottom)
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+            addView(top, lp(MATCH, dp(28)))
+            addView(main, lp(MATCH, 0, 1f).apply { topMargin = dp(10) })
+            addView(navRow(iconOnly = false), lp(MATCH, WRAP).apply { topMargin = dp(10) })
+        }
+    }
+
+    private fun buildCompact(): View {
+        val hero = card(padH = 16, padV = 12).apply {
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(statusDot.detached(), lp(dp(8), dp(8)).apply { rightMargin = dp(8) })
+                addView(status.detached(), lp(0, WRAP, 1f))
+            })
+            addView(warnText.detached(), lp(WRAP, WRAP).apply { topMargin = dp(8) })
+            addView(bigRow(), lp(MATCH, WRAP).apply { topMargin = dp(6) })
+            addView(segments.detached(), lp(MATCH, dp(12)).apply { topMargin = dp(6) })
+            addView(tipText.detached(), lp(MATCH, dp(26)).apply { topMargin = dp(6) })
+        }
+
+        val tiles = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(tile("Kühlwasser", coolantText, "°C"), lp(0, WRAP, 1f))
+            addView(tile("Batterie", voltText, "V"), lp(0, WRAP, 1f).apply { leftMargin = dp(8) })
+        }
+
+        // Content scrolls if the window is low; the buttons stay at the bottom.
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(hero)
+            addView(tripCard(withAvgColumn = true), lp(MATCH, WRAP).apply { topMargin = dp(8) })
+            addView(tiles, lp(MATCH, WRAP).apply { topMargin = dp(8) })
+        }
+        // Graph, range and the other tiles are not shown here; they keep updating detached.
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            addView(ScrollView(this@MainActivity).apply {
+                isVerticalScrollBarEnabled = false
+                addView(content)
+            }, lp(MATCH, 0, 1f))
+            addView(navRow(iconOnly = true), lp(MATCH, WRAP).apply { topMargin = dp(8) })
         }
     }
 }

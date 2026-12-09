@@ -3,6 +3,7 @@ name: APK bauen
 on:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -19,17 +20,27 @@ jobs:
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
       - name: Tests und APK
-        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
+        run: ./gradlew --no-daemon testReleaseUnitTest assembleRelease
       - name: APK umbenennen
-        run: cp app/build/outputs/apk/debug/app-debug.apk bora-obd.apk
+        run: cp app/build/outputs/apk/release/app-release.apk bora-obd.apk
       - uses: actions/upload-artifact@v4
         with:
           name: bora-obd-apk
           path: bora-obd.apk
-      - name: Als Release "latest" veröffentlichen
+      - name: Entwicklungsstand als Vorabversion "latest"
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: Bora OBD (neueste Version)
-          body: APK auf der OttoScreen herunterladen und installieren.
+          name: Bora OBD (Entwicklungsstand)
+          body: Automatisch gebaut aus dem neuesten Stand von main. Für den Alltag die neueste Version (v…) nehmen.
+          prerelease: true
+          files: bora-obd.apk
+      - name: Release veröffentlichen
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Bora OBD ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          make_latest: true
           files: bora-obd.apk

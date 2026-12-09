@@ -122,6 +122,7 @@ class MainActivity : Activity(), EngineListener {
         updateTrip()
         onSettingsChanged()
         engine.pendingVehicle?.let { askVehicle(it) }
+        autoCheckUpdate()
     }
 
     override fun onStop() {
@@ -470,6 +471,7 @@ class MainActivity : Activity(), EngineListener {
             "Diagnose-Protokoll",
             "Datensicherung",
             "OBD-Adapter wählen",
+            "Nach Updates suchen (installiert: ${Updater.localVersion(this)})",
         )
         AlertDialog.Builder(this)
             .setTitle("Mehr")
@@ -485,6 +487,7 @@ class MainActivity : Activity(), EngineListener {
                     7 -> showDiag()
                     8 -> showBackup()
                     9 -> pickDevice()
+                    10 -> checkUpdate(manual = true)
                 }
             }
             .setNegativeButton("Schließen", null)
@@ -722,6 +725,90 @@ class MainActivity : Activity(), EngineListener {
         } catch (e: Exception) {
             toast("Fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}")
         }
+    }
+
+    // ---------- App update ----------
+
+    /** At most once a day, when switched on in the settings. */
+    private fun autoCheckUpdate() {
+        if (!engine.prefs.getBoolean("autoUpdate", true)) return
+        val today = PriceHistory.epochDay(System.currentTimeMillis())
+        if (engine.prefs.getLong("updateCheckDay", -1) == today) return
+        engine.prefs.edit().putLong("updateCheckDay", today).apply()
+        checkUpdate(manual = false)
+    }
+
+    private fun checkUpdate(manual: Boolean) {
+        if (manual) toast("Suche nach Updates …")
+        Thread {
+            val result = try {
+                Result.success(Updater.check(this))
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                result.onSuccess { info ->
+                    when {
+                        info != null -> offerUpdate(info)
+                        manual -> toast("Du hast die neueste Version (${Updater.localVersion(this)})")
+                    }
+                }.onFailure { e ->
+                    engine.diag.add("Update-Suche fehlgeschlagen: ${e.message}")
+                    if (manual) toast("Update-Suche fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+        }.start()
+    }
+
+    private fun offerUpdate(info: UpdateInfo) {
+        val notes = info.notes.replace("**", "").replace("## ", "").trim().take(1500)
+        AlertDialog.Builder(this)
+            .setTitle("Update auf ${info.version} verfügbar")
+            .setMessage("Installiert: ${Updater.localVersion(this)}\n\n$notes")
+            .setPositiveButton("Installieren") { _, _ -> installUpdate(info) }
+            .setNegativeButton("Später", null)
+            .show()
+    }
+
+    private fun installUpdate(info: UpdateInfo) {
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            AlertDialog.Builder(this)
+                .setTitle("Einmal erlauben")
+                .setMessage(
+                    "Damit sich die App selbst aktualisieren kann, im nächsten Fenster " +
+                        "„Dieser Quelle vertrauen“ / „Von dieser Quelle zulassen“ einschalten, " +
+                        "dann zurück und noch einmal „Installieren“ tippen.",
+                )
+                .setPositiveButton("Weiter") { _, _ ->
+                    startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                }
+                .setNegativeButton("Abbrechen", null)
+                .show()
+            return
+        }
+        val d = AlertDialog.Builder(this)
+            .setTitle("Update ${info.version}")
+            .setMessage("Lade herunter …")
+            .setCancelable(false)
+            .create()
+        d.show()
+        engine.saveState()
+        Thread {
+            try {
+                Updater.install(this, info) { pct -> runOnUiThread { d.setMessage("Lade herunter … $pct %") } }
+                runOnUiThread {
+                    d.setMessage("Android fragt gleich, ob das Update installiert werden soll – „Installieren“ tippen.")
+                    root.postDelayed({ if (d.isShowing) d.dismiss() }, 4000)
+                }
+            } catch (e: Exception) {
+                engine.diag.add("Update-Download fehlgeschlagen: ${e.message}")
+                runOnUiThread {
+                    d.dismiss()
+                    toast("Update fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+        }.start()
     }
 
     // ---------- Maintenance ----------
@@ -1019,6 +1106,7 @@ class MainActivity : Activity(), EngineListener {
         val openOnBoot = check("Dabei auch die App öffnen (braucht „Über anderen Apps einblenden“)", engine.openOnBoot)
         val overlay = check("Schwebende Verbrauchsanzeige über CarPlay", engine.overlay)
         val voice = check("Sprachansagen für Warnungen", engine.voice)
+        val autoUpdate = check("Täglich nach App-Updates suchen", engine.prefs.getBoolean("autoUpdate", true))
 
         label("Spritpreis")
         val auto = check("Automatisch (E5, Ø 7 Tage, Tankstellen im Umkreis von 10 km)", engine.autoPrice)
@@ -1049,6 +1137,7 @@ class MainActivity : Activity(), EngineListener {
                 engine.overlay = overlay.isChecked
                 val voiceNew = voice.isChecked && !engine.voice
                 engine.voice = voice.isChecked
+                engine.prefs.edit().putBoolean("autoUpdate", autoUpdate.isChecked).apply()
                 engine.alarmPrice = num(alarm)?.takeIf { it in 0.5..5.0 } ?: 0.0
                 num(price)?.takeIf { it in 0.5..5.0 }?.let { engine.manualPrice = it }
                 num(tankSize)?.takeIf { it in 20.0..150.0 }?.let { engine.tank.tankSizeL = it }

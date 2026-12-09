@@ -158,4 +158,16 @@ class ExtrasTest {
         val cruise = demoRpm(90.0)
         assertTrue("rpm at 90 km/h: $cruise", cruise in 2400.0..2900.0)
     }
+
+    @Test
+    fun versionCompare() {
+        assertEquals(listOf(0, 5, 0), Versions.parse("v0.5.0"))
+        assertTrue(Versions.isNewer("v0.5.1", "0.5.0"))
+        assertTrue(Versions.isNewer("v0.10.0", "0.9.3"))
+        assertTrue(Versions.isNewer("1.0", "0.9.9"))
+        assertFalse(Versions.isNewer("v0.5.0", "0.5.0"))
+        assertFalse(Versions.isNewer("v0.5", "0.5.0"))
+        assertFalse(Versions.isNewer("v0.4.1", "0.5.0"))
+        assertFalse(Versions.isNewer("latest", "0.5.0"))
+    }
 }

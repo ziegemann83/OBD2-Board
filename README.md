@@ -58,3 +58,9 @@ Releases → neueste Version (v…) als `obd2-board.apk` ab.
 - Fahrzeug-Check: Thermostat, Batterie/Lichtmaschine, Lambda-Test, Kurzstrecken
 - Tankstellen in der Nähe mit Navigation, Preisalarm
 - Eco-Note pro Fahrt, Sprachansagen, Datensicherung
+
+## Updates (ab 0.6.0)
+
+Die App sucht einmal am Tag selbst nach einer neuen Version auf GitHub (Mehr → „Nach Updates suchen“ geht auch von Hand). Beim ersten Update fragt Android einmal, ob die App Updates installieren darf.
+
+Direkter Download der aktuellen Version: https://github.com/ziegemann83/OBD2-Board/releases/latest/download/obd2-board.apk

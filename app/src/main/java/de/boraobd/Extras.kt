@@ -338,3 +338,27 @@ fun demoRpm(speedKmh: Double): Double {
     }
     return maxOf(900.0, speedKmh / DEMO_GEARS[gear] * 1000.0)
 }
+
+// ---------- App version ----------
+
+/** Version numbers like "v0.5.0" or "0.5.1". Pure logic, unit-tested. */
+object Versions {
+    fun parse(v: String): List<Int> =
+        v.trim().removePrefix("v").removePrefix("V").split('.', '-', ' ')
+            .map { part -> part.takeWhile { it.isDigit() } }
+            .takeWhile { it.isNotEmpty() }
+            .map { it.toInt() }
+
+    /** true if [remote] is a higher version than [local]. */
+    fun isNewer(remote: String, local: String): Boolean {
+        val r = parse(remote)
+        val l = parse(local)
+        if (r.isEmpty()) return false
+        for (i in 0 until maxOf(r.size, l.size)) {
+            val a = r.getOrElse(i) { 0 }
+            val b = l.getOrElse(i) { 0 }
+            if (a != b) return a > b
+        }
+        return false
+    }
+}

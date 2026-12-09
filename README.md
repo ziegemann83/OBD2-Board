@@ -52,3 +52,9 @@ Releases → neueste Version (v…) als `obd2-board.apk` ab.
 - Automatische Fahrzeugerkennung (über die Fahrgestellnummer oder die vom Steuergerät unterstützten Werte)
 
 **Wenn etwas nicht klappt:** Mehr → Diagnose-Protokoll → Teilen und das Protokoll schicken.
+
+## Neu in 0.5.0
+
+- Fahrzeug-Check: Thermostat, Batterie/Lichtmaschine, Lambda-Test, Kurzstrecken
+- Tankstellen in der Nähe mit Navigation, Preisalarm
+- Eco-Note pro Fahrt, Sprachansagen, Datensicherung

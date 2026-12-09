@@ -35,6 +35,10 @@ abstract class DataSource(name: String) : Thread(name) {
     /** Only poll the speed (for the 0-100 measurement: more samples per second). */
     @Volatile
     var speedOnly = false
+
+    /** Lambda test: poll only the probe before the catalyst, as fast as possible. */
+    @Volatile
+    var lambdaTest = false
     protected val requests = ConcurrentLinkedQueue<Request>()
 
     fun request(r: Request) {
@@ -252,6 +256,7 @@ class ElmBluetoothSource(
             else -> throw IOException("Auto liefert weder Luftmasse noch Saugrohrdruck")
         }
         val fast = listOf(Pid.RPM, airPid, Pid.SPEED).filter { it in supported }
+        val o2Pid = (0x14..0x1B).firstOrNull { it in supported }
         val slow = listOf(Pid.IAT, Pid.STFT, Pid.LTFT, Pid.FUEL_STATUS, Pid.COOLANT, Pid.THROTTLE)
             .filter { it in supported }
 
@@ -269,22 +274,31 @@ class ElmBluetoothSource(
             handleRequests(supported)
             // 0-100 mode: speed as often as possible, rpm and air (pressure or MAF) every 3rd round so
             // consumption and the trip don't run on stale values.
-            val pids = if (!speedOnly || cycle % 3 == 0) ArrayList(fast) else arrayListOf(Pid.SPEED)
-            if (!speedOnly && slow.isNotEmpty()) pids.add(slow[cycle % slow.size])
+            val focus = lambdaTest && o2Pid != null
+            val pids = when {
+                focus -> if (cycle % 4 == 0) arrayListOf(o2Pid!!, Pid.RPM) else arrayListOf(o2Pid!!)
+                !speedOnly || cycle % 3 == 0 -> ArrayList(fast)
+                else -> arrayListOf(Pid.SPEED)
+            }
+            if (!speedOnly && !focus && slow.isNotEmpty()) pids.add(slow[cycle % slow.size])
+            var o2: Double? = null
             for (pid in pids) {
                 val raw = command("01" + Pid.hex(pid))
                 val data = Elm.parsePidReply(raw, pid)
-                val v = data?.let { Elm.decode(pid, it) }
+                val v = data?.let { if (pid == o2Pid) it.firstOrNull()?.div(200.0) else Elm.decode(pid, it) }
                 if (v != null) {
-                    values[pid] = v
+                    if (pid == o2Pid) o2 = v else values[pid] = v
                     failures = 0
                 } else if (isError(raw)) {
                     failures++
                 }
             }
             if (failures > 6) throw IOException("Verbindung zum Steuergerät verloren")
-            if (!speedOnly) {
-                if (cycle % 15 == 0) voltage = Elm.parseVoltage(command("ATRV")) ?: voltage
+            if (!speedOnly && !focus) {
+                // Engine off or cranking: voltage every round, so rest voltage and the
+                // cranking dip are caught; otherwise every 15th round.
+                val engineOff = (values[Pid.RPM] ?: 0.0) < 300
+                if (cycle % 15 == 0 || engineOff) voltage = Elm.parseVoltage(command("ATRV")) ?: voltage
                 if (cycle % 40 == 0 && Pid.MONITOR_STATUS in supported) {
                     Elm.parsePidReply(command("0101"), Pid.MONITOR_STATUS)?.let { mil = Elm.parseMil(it) }
                 }
@@ -306,13 +320,12 @@ class ElmBluetoothSource(
                     voltage = voltage,
                     milOn = mil?.first,
                     dtcCount = mil?.second,
+                    o2Volts = o2,
                 ),
             )
         }
     }
 }
-
-/** km/h per 1000 rpm in gears 1-5 (VW Bora 1.4 16V, 5-speed). */
 
 /** Demo without car: simulated drive (accelerate, cruise, overrun, idle). */
 class DemoSource(private val listener: ObdListener, private val log: DiagLog) : DataSource("obd-demo") {
@@ -359,14 +372,21 @@ class DemoSource(private val listener: ObdListener, private val log: DiagLog) : 
                 phase < 47 -> { speed = 90 - (phase - 37) * 8; map = 22.0; fuelStatus = 4 } // overrun
                 else -> { speed = 0.0; map = 30.0 }                       // idle
             }
-            listener.onSample(
+            val sample = if (lambdaTest) {
+                // standing at 2500 rpm, healthy probe swinging about 0.8 times per second
+                EngineSample(
+                    rpm = 2500.0, speedKmh = 0.0, mapKpa = 32.0, iatC = 28.0, coolantC = 90.0, voltage = 14.1,
+                    o2Volts = 0.45 + 0.38 * kotlin.math.sin(2 * Math.PI * 0.8 * t),
+                )
+            } else {
                 EngineSample(
                     rpm = demoRpm(speed), speedKmh = speed, mapKpa = map, iatC = 28.0,
                     stftPct = 1.5, ltftPct = 2.3, fuelStatus = fuelStatus,
-                    coolantC = minOf(90.0, 40 + t), voltage = 14.1,
+                    coolantC = minOf(90.0, 40 + t), voltage = if (speed > 0 || phase >= 47) 14.1 else 12.5,
                     milOn = demoCodes.isNotEmpty(), dtcCount = demoCodes.size,
-                ),
-            )
+                )
+            }
+            listener.onSample(sample)
             try {
                 Thread.sleep(250)
             } catch (e: InterruptedException) {

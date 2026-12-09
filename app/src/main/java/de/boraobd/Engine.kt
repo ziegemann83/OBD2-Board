@@ -2,6 +2,12 @@ package de.boraobd
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.net.Uri
+import android.speech.tts.TextToSpeech
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.SharedPreferences
@@ -44,6 +50,8 @@ interface EngineListener {
     fun onVehicleUnknown(fingerprint: String) {}
     fun onAccel(state: AccelTimer.State, resultS: Double?) {}
     fun onSettingsChanged() {}
+    fun onLambda(progress: Double, result: LambdaTest.Result?, error: String?) {}
+    fun onStations(list: List<Station>?, error: String?) {}
 }
 
 /**
@@ -86,6 +94,22 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     private var samplesSinceSave = 0
     private var source: DataSource? = null
     private var accel: AccelTimer? = null
+    private var lambda: LambdaTest? = null
+    private var lambdaStartMs = 0L
+
+    // Checks for the current drive
+    val thermostat = ThermostatMonitor()
+    val battery = BatteryMonitor()
+    private val eco = EcoScore()
+
+    /** Stations of the last price query, cheapest first. */
+    var stations: List<Station> = emptyList()
+        private set
+    var stationsTime = 0L
+        private set
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private val spokenAt = HashMap<String, Long>()
 
     var connected = false
         private set
@@ -107,6 +131,9 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     var autostart = true
     var openOnBoot = false
     var overlay = false
+    var voice = false
+    /** Price alarm in €/l, 0 = off. */
+    var alarmPrice = 0.0
 
     /** Set by the screen: the floating display is only shown while the app is not visible. */
     var activityVisible = false
@@ -145,6 +172,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         autostart = prefs.getBoolean("autostart", true)
         openOnBoot = prefs.getBoolean("openOnBoot", false)
         overlay = prefs.getBoolean("overlay", false)
+        voice = prefs.getBoolean("voice", false)
+        alarmPrice = prefs.getFloat("alarmPrice", 0f).toDouble()
         tank.tankSizeL = prefs.getFloat("tankSize", 55f).toDouble()
         tank.usedL = prefs.getFloat("tankUsed", 0f).toDouble()
         tank.km = prefs.getFloat("tankKm", 0f).toDouble()
@@ -180,6 +209,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             .putBoolean("autostart", autostart)
             .putBoolean("openOnBoot", openOnBoot)
             .putBoolean("overlay", overlay)
+            .putBoolean("voice", voice)
+            .putFloat("alarmPrice", alarmPrice.toFloat())
             .putFloat("tankSize", tank.tankSizeL.toFloat())
             .apply()
         notifySettings()
@@ -275,6 +306,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         smoothPer100.reset()
         smoothLph.reset()
         if (s is DemoSource) demoTrip = TripTracker()
+        battery.reset()
+        lambda = null
         s.start()
         notifySettings()
     }
@@ -322,6 +355,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         source = null
         connected = false
         accel = null
+        lambda = null
         notifySettings()
     }
 
@@ -420,7 +454,24 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
 
         val lph = calc.litersPerHour(s)
         val fuelCut = calc.isFuelCut(s)
-        trip.update(now, s.rpm, lph, s.speedKmh, dt, currentPrice())?.let { tripFinished(it) }
+        val wasActive = trip.active
+        val finished = trip.update(now, s.rpm, lph, s.speedKmh, dt, currentPrice())
+        if (isDemo) {
+            finished?.let { listeners.forEach { l -> l.onTripFinished(it) } }
+        } else {
+            finished?.let { tripFinished(it) }
+            if (!wasActive && trip.active) {
+                thermostat.reset()
+                eco.reset()
+            }
+        }
+        val running = (s.rpm ?: 0.0) >= 300
+        if (!isDemo) {
+            thermostat.update(dt, s.coolantC, s.speedKmh, running)
+            battery.update(dt, s.rpm, s.voltage)
+            eco.update(dt, s.rpm, s.speedKmh, s.coolantC)
+        }
+        lambda?.let { lt -> processLambda(lt, now, s) }
         if (!isDemo && dt > 0 && dt <= 10) {
             val km = (s.speedKmh ?: 0.0) * dt / 3600.0
             if (lph != null) tank.add(lph * dt / 3600.0, km)
@@ -453,8 +504,9 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             moving = moving,
             fuelCut = fuelCut,
             tip = Advisor.tip(s, fuelCut),
-            warning = Advisor.warning(s) ?: maintenanceAdvice(),
+            warning = Advisor.warning(s) ?: thermostat.advice() ?: batteryAdvice() ?: maintenanceAdvice(),
         )
+        state.warning?.let { if (it.level != Level.INFO) speak(it.text) }
         lastLive = state
         listeners.forEach { it.onLive(state) }
 
@@ -464,7 +516,15 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         }
     }
 
-    private fun tripFinished(r: TripRecord) {
+    private fun tripFinished(raw: TripRecord) {
+        val r = raw.copy(
+            maxCoolant = thermostat.maxCoolant?.toInt() ?: -1,
+            eco = eco.score() ?: -1,
+        )
+        saveChecks()
+        lastEcoHints = eco.hints()
+        thermostat.reset()
+        eco.reset()
         store.append(r)
         saveState()
         diag.add("Fahrt gespeichert: ${r.toCsv()}")
@@ -486,6 +546,156 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         saveSettings()
     }
 
+    // ---------- Vehicle checks ----------
+
+    /** Hints of the last finished drive (eco score). */
+    var lastEcoHints: List<String> = emptyList()
+        private set
+
+    private fun batteryAdvice(): Advice? {
+        val c = battery.chargeV ?: return null
+        return when {
+            c < 13.2 -> Advice("Lichtmaschine lädt zu wenig (${String.format(Locale.GERMANY, "%.1f", c)} V)", Level.WARN)
+            c > 14.8 -> Advice("Ladespannung zu hoch – Regler prüfen", Level.WARN)
+            else -> null
+        }
+    }
+
+    /** Stores the verdicts of the current drive per vehicle, so the check page shows the latest. */
+    fun saveChecks() {
+        val e = prefs.edit()
+        thermostat.verdict()?.let { e.putString("checkThermo$profileIndex", it) }
+        battery.verdicts().takeIf { it.isNotEmpty() }?.let { e.putString("checkBatt$profileIndex", it.joinToString("\n")) }
+        e.putLong("checkTime$profileIndex", System.currentTimeMillis())
+        e.apply()
+    }
+
+    /** Current verdicts, falling back to the last saved ones. */
+    fun thermostatVerdict(): String? = thermostat.verdict() ?: prefs.getString("checkThermo$profileIndex", null)
+
+    fun batteryVerdicts(): List<String> =
+        battery.verdicts().ifEmpty { prefs.getString("checkBatt$profileIndex", null)?.split('\n').orEmpty() }
+
+    fun lambdaVerdict(): String? = prefs.getString("checkLambda$profileIndex", null)
+
+    // ---------- Lambda test ----------
+
+    fun startLambdaTest() {
+        val s = source ?: return
+        lambda = LambdaTest()
+        lambdaStartMs = System.currentTimeMillis()
+        s.lambdaTest = true
+        diag.add("Lambda-Test gestartet")
+    }
+
+    fun cancelLambdaTest() {
+        lambda = null
+        source?.lambdaTest = false
+    }
+
+    private fun processLambda(lt: LambdaTest, now: Long, s: EngineSample) {
+        val v = s.o2Volts
+        if (v == null) {
+            if (now - lambdaStartMs > 8000 && lt.progress(now) == 0.0) {
+                cancelLambdaTest()
+                listeners.forEach { it.onLambda(0.0, null, "Das Steuergerät liefert keine Lambdaspannung.") }
+            }
+            return
+        }
+        lt.add(now, v)
+        if (!lt.done(now)) {
+            listeners.forEach { it.onLambda(lt.progress(now), null, null) }
+            return
+        }
+        cancelLambdaTest()
+        val r = lt.result()
+        if (r == null) {
+            listeners.forEach { it.onLambda(1.0, null, "Zu wenige Messwerte – Verbindung zu langsam.") }
+            return
+        }
+        diag.add("Lambda-Test: ${r.samples} Werte, ${r.min}–${r.max} V, ${r.switchesPer10s}/10 s")
+        if (!isDemo) prefs.edit().putString("checkLambda$profileIndex", r.verdict).apply()
+        listeners.forEach { it.onLambda(1.0, r, null) }
+    }
+
+    // ---------- Voice ----------
+
+    /** Speaks warnings, each text at most every 10 minutes. */
+    private fun speak(text: String) {
+        if (!voice) return
+        val now = System.currentTimeMillis()
+        if (now - (spokenAt[text] ?: 0L) < 10 * 60_000L) return
+        spokenAt[text] = now
+        val t = tts
+        if (t == null) {
+            tts = TextToSpeech(ctx) { status ->
+                ttsReady = status == TextToSpeech.SUCCESS
+                if (ttsReady) {
+                    tts?.language = Locale.GERMANY
+                    tts?.speak(text.replace("–", ","), TextToSpeech.QUEUE_ADD, null, "warn")
+                }
+            }
+        } else if (ttsReady) {
+            t.speak(text.replace("–", ","), TextToSpeech.QUEUE_ADD, null, "warn")
+        }
+    }
+
+    fun testVoice() {
+        spokenAt.remove("Sprachansagen sind eingeschaltet")
+        val was = voice
+        voice = true
+        speak("Sprachansagen sind eingeschaltet")
+        voice = was
+    }
+
+    // ---------- Price alarm ----------
+
+    private fun checkPriceAlarm() {
+        val best = stations.firstOrNull()
+        val today = PriceHistory.epochDay(System.currentTimeMillis())
+        if (!Stations.shouldAlert(best, alarmPrice, prefs.getLong("alarmDay", -1), today)) return
+        prefs.edit().putLong("alarmDay", today).apply()
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(NotificationChannel("price", "Preisalarm", NotificationManager.IMPORTANCE_DEFAULT))
+        }
+        val nav = PendingIntent.getActivity(
+            ctx, 2, navigationIntent(best!!), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val text = String.format(Locale.GERMANY, "%s: E5 %.3f € (%.1f km)", best.brand.ifBlank { best.name }, best.price, best.distKm)
+        @Suppress("DEPRECATION")
+        val b = if (Build.VERSION.SDK_INT >= 26) android.app.Notification.Builder(ctx, "price") else android.app.Notification.Builder(ctx)
+        val n = b.setSmallIcon(R.drawable.ic_fuel)
+            .setContentTitle("Sprit günstig: unter " + String.format(Locale.GERMANY, "%.3f €", alarmPrice))
+            .setContentText(text)
+            .setContentIntent(nav)
+            .setAutoCancel(true)
+            .build()
+        try {
+            nm.notify(3, n)
+        } catch (e: SecurityException) {
+            diag.add("Preisalarm: Benachrichtigung nicht erlaubt")
+        }
+        speak("Sprit günstig, $text")
+    }
+
+    /** Starts navigation to a station (Google Maps or any map app). */
+    fun navigationIntent(st: Station): Intent {
+        val label = Uri.encode(st.brand.ifBlank { st.name })
+        return Intent(Intent.ACTION_VIEW, Uri.parse("geo:${st.lat},${st.lng}?q=${st.lat},${st.lng}($label)"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    // ---------- Backup ----------
+
+    fun exportBackup(): String = Backup.export(prefs, store.csv())
+
+    /** Restores settings and logbook; the app must be restarted afterwards. */
+    fun importBackup(text: String) {
+        stopSource()
+        Backup.import(text, prefs, store)
+    }
+
     // ---------- Fuel price ----------
 
     @SuppressLint("MissingPermission")
@@ -504,8 +714,9 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         return Pair(prefs.getFloat("lat", 0f).toDouble(), prefs.getFloat("lng", 0f).toDouble())
     }
 
+    /** Fetches the stations nearby (also without automatic price, if a key is set). */
     fun refreshPrice() {
-        if (!autoPrice) return notifySettings()
+        if (!autoPrice && apiKey.isBlank()) return notifySettings()
         if (apiKey.isBlank()) {
             priceInfo = "kein Tankerkönig-Schlüssel"
             return notifySettings()
@@ -518,8 +729,14 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         val key = apiKey
         Thread {
             try {
-                val avg = TankerkoenigClient.fetchE5Average(key, loc.first, loc.second)
+                val list = TankerkoenigClient.fetchStations(key, loc.first, loc.second)
+                val avg = PriceHistory.stationAverage(list.filter { it.isOpen }.mapNotNull { it.price })
+                    ?: throw IllegalStateException("Keine geöffnete Tankstelle im Umkreis")
                 main.post {
+                    stations = Stations.cheapest(list)
+                    stationsTime = System.currentTimeMillis()
+                    listeners.forEach { it.onStations(stations, null) }
+                    checkPriceAlarm()
                     val now = System.currentTimeMillis()
                     prices.add(PriceHistory.epochDay(now), avg)
                     hourly.add(Calendar.getInstance().apply { timeInMillis = now }.get(Calendar.HOUR_OF_DAY), avg)
@@ -530,6 +747,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
                 }
             } catch (e: Exception) {
                 main.post {
+                    listeners.forEach { it.onStations(null, e.message ?: e.javaClass.simpleName) }
                     priceInfo = "Abruf fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}"
                     diag.add("Spritpreis-Abruf fehlgeschlagen: ${e.message}")
                     notifySettings()

@@ -47,6 +47,8 @@ class MainActivity : Activity(), EngineListener {
 
     companion object {
         private const val REQ_PERMS = 1
+        private const val REQ_BACKUP_SAVE = 2
+        private const val REQ_BACKUP_LOAD = 3
         /** Below this width (e.g. split screen next to CarPlay) the compact layout is used. */
         private const val COMPACT_BELOW_DP = 760
     }
@@ -62,6 +64,8 @@ class MainActivity : Activity(), EngineListener {
     private var liveDialog: AlertDialog? = null
     private var readinessDialog: AlertDialog? = null
     private var accelDialog: AlertDialog? = null
+    private var lambdaDialog: AlertDialog? = null
+    private var stationsDialog: AlertDialog? = null
     private var vehicleDialogShown = false
 
     // Views are created once and re-parented when switching between wide and compact layout.
@@ -209,8 +213,29 @@ class MainActivity : Activity(), EngineListener {
     override fun onTripChanged() = updateTrip()
 
     override fun onTripFinished(r: TripRecord) {
-        toast("Fahrt gespeichert: ${fmt(r.km)} km, Ø ${r.avgPer100?.let { fmt(it) } ?: "–"} l/100 km, ${fmt(r.cost, 2)} €")
+        val eco = if (r.eco >= 0) ", Eco ${r.eco}/100" else ""
+        val hints = engine.lastEcoHints.takeIf { it.isNotEmpty() }?.joinToString(", ", prefix = "\nTipp: ") ?: ""
+        toast("Fahrt gespeichert: ${fmt(r.km)} km, Ø ${r.avgPer100?.let { fmt(it) } ?: "–"} l/100 km, ${fmt(r.cost, 2)} €$eco$hints")
         updateTrip()
+    }
+
+    override fun onLambda(progress: Double, result: LambdaTest.Result?, error: String?) {
+        val d = lambdaDialog ?: return
+        d.setMessage(
+            when {
+                error != null -> error
+                result != null -> result.verdict + "\n\n" +
+                    "Messbereich ${fmt(result.min, 2)}–${fmt(result.max, 2)} V, ${fmt(result.switchesPer10s)} Wechsel pro 10 s, " +
+                    "${result.samples} Messwerte."
+                else -> "Messe … ${(progress * 100).toInt()} %\nDrehzahl um 2500 U/min halten."
+            },
+        )
+    }
+
+    override fun onStations(list: List<Station>?, error: String?) {
+        val d = stationsDialog ?: return
+        d.dismiss()
+        if (list == null) toast("Abruf fehlgeschlagen: $error") else showStations()
     }
 
     override fun onSettingsChanged() {
@@ -440,7 +465,10 @@ class MainActivity : Activity(), EngineListener {
             "Wartung",
             "0–100 km/h messen",
             "Statistik",
+            "Fahrzeug-Check (Thermostat, Batterie, Lambdasonde)",
+            "Tankstellen in der Nähe",
             "Diagnose-Protokoll",
+            "Datensicherung",
             "OBD-Adapter wählen",
         )
         AlertDialog.Builder(this)
@@ -452,8 +480,11 @@ class MainActivity : Activity(), EngineListener {
                     2 -> showMaintenance()
                     3 -> showAccel()
                     4 -> showStats()
-                    5 -> showDiag()
-                    6 -> pickDevice()
+                    5 -> showChecks()
+                    6 -> showStations()
+                    7 -> showDiag()
+                    8 -> showBackup()
+                    9 -> pickDevice()
                 }
             }
             .setNegativeButton("Schließen", null)
@@ -528,6 +559,169 @@ class MainActivity : Activity(), EngineListener {
             .setNegativeButton("Später", null)
             .setOnDismissListener { vehicleDialogShown = false }
             .show()
+    }
+
+    // ---------- Vehicle check ----------
+
+    private fun showChecks() {
+        val sb = StringBuilder()
+        sb.append("THERMOSTAT\n")
+        sb.append(engine.thermostatVerdict() ?: "Noch keine Messung – braucht einen Kaltstart (unter 40 °C) mit Fahrt bis 80 °C.")
+        sb.append("\n\nBATTERIE UND LICHTMASCHINE\n")
+        val batt = engine.batteryVerdicts()
+        sb.append(
+            if (batt.isEmpty()) "Noch keine Messung – App vor dem Anlassen verbinden (Zündung an, Motor aus)."
+            else batt.joinToString("\n"),
+        )
+        sb.append("\n\nLAMBDASONDE\n")
+        sb.append(engine.lambdaVerdict() ?: "Noch nicht getestet – „Lambda-Test“ antippen.")
+        sb.append("\n\nKURZSTRECKEN\n")
+        sb.append(ShortTrips.verdict(engine.store.load()) ?: "Noch zu wenige Fahrten mit Temperaturdaten (ab 5).")
+        sb.append("\n\nHinweis: Die Prüfungen sind Hinweise aus den OBD-Werten, keine Werkstatt-Diagnose.")
+        AlertDialog.Builder(this)
+            .setTitle("Fahrzeug-Check – ${PROFILES[engine.profileIndex].name}")
+            .setView(ScrollView(this).apply { addView(monoText(sb.toString()).apply { typeface = Typeface.DEFAULT }) })
+            .setPositiveButton("Schließen", null)
+            .setNeutralButton("Lambda-Test") { _, _ -> showLambdaTest() }
+            .show()
+    }
+
+    private fun showLambdaTest() {
+        if (!needConnection()) return
+        AlertDialog.Builder(this)
+            .setTitle("Lambda-Test")
+            .setMessage(
+                "Nur im Stand, Handbremse an, Motor warm (Kühlwasser über 80 °C).\n\n" +
+                    "Nach „Start“ die Drehzahl 20 Sekunden lang um 2500 U/min halten. " +
+                    "Die App misst, wie schnell die Sonde vor dem Kat zwischen mager und fett wechselt.",
+            )
+            .setPositiveButton("Start") { _, _ ->
+                val coolant = engine.lastLive?.sample?.coolantC
+                if (coolant != null && coolant < 75 && !engine.isDemo) {
+                    toast("Motor noch kalt (${coolant.toInt()} °C) – erst warmfahren")
+                    return@setPositiveButton
+                }
+                val d = AlertDialog.Builder(this)
+                    .setTitle("Lambda-Test")
+                    .setMessage("Starte …")
+                    .setPositiveButton("Schließen", null)
+                    .create()
+                d.setOnDismissListener {
+                    lambdaDialog = null
+                    engine.cancelLambdaTest()
+                }
+                d.show()
+                lambdaDialog = d
+                engine.startLambdaTest()
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    // ---------- Petrol stations ----------
+
+    private fun showStations() {
+        val list = engine.stations
+        val fresh = System.currentTimeMillis() - engine.stationsTime < 30 * 60_000L
+        if (list.isEmpty() || !fresh) {
+            if (engine.apiKey.isBlank()) {
+                toast("Dafür in den Einstellungen den kostenlosen Tankerkönig-Schlüssel eintragen")
+                return
+            }
+            val d = AlertDialog.Builder(this)
+                .setTitle("Tankstellen")
+                .setMessage("Lade Preise …")
+                .setNegativeButton("Abbrechen", null)
+                .create()
+            d.setOnDismissListener { stationsDialog = null }
+            d.show()
+            stationsDialog = d
+            engine.refreshPrice()
+            return
+        }
+        val time = SimpleDateFormat("HH:mm", Locale.GERMANY).format(Date(engine.stationsTime))
+        val shown = list.take(15)
+        val items = shown.map {
+            String.format(
+                Locale.GERMANY, "%.3f €   %s · %.1f km\n%s",
+                it.price, it.brand.ifBlank { it.name }, it.distKm, it.address,
+            )
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("E5 in der Nähe (Stand $time)")
+            .setItems(items) { _, i ->
+                try {
+                    startActivity(engine.navigationIntent(shown[i]))
+                } catch (e: Exception) {
+                    toast("Keine Navigations-App gefunden")
+                }
+            }
+            .setPositiveButton("Schließen", null)
+            .setNeutralButton("Aktualisieren") { _, _ ->
+                engine.refreshPrice()
+                toast("Lade Preise …")
+            }
+            .show()
+    }
+
+    // ---------- Backup ----------
+
+    private fun showBackup() {
+        AlertDialog.Builder(this)
+            .setTitle("Datensicherung")
+            .setMessage(
+                "Sichert Einstellungen, Fahrtenbuch, Tank, Wartung und Spritpreise in eine Datei " +
+                    "(z. B. auf einen USB-Stick oder in Google Drive).\n\n" +
+                    "Beim Wiederherstellen werden die aktuellen Daten ersetzt.",
+            )
+            .setPositiveButton("Sichern") { _, _ ->
+                val name = "obd2-board-" + SimpleDateFormat("yyyy-MM-dd", Locale.GERMANY).format(Date()) + ".json"
+                engine.saveState()
+                startActivityForResult(
+                    Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("application/json").putExtra(Intent.EXTRA_TITLE, name),
+                    REQ_BACKUP_SAVE,
+                )
+            }
+            .setNeutralButton("Wiederherstellen") { _, _ ->
+                startActivityForResult(
+                    Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
+                    REQ_BACKUP_LOAD,
+                )
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    @Deprecated("Activity result API of the framework")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null) return
+        try {
+            when (requestCode) {
+                REQ_BACKUP_SAVE -> {
+                    contentResolver.openOutputStream(uri, "wt")!!.use { it.write(engine.exportBackup().toByteArray()) }
+                    toast("Sicherung gespeichert")
+                }
+                REQ_BACKUP_LOAD -> {
+                    val text = contentResolver.openInputStream(uri)!!.use { it.readBytes().toString(Charsets.UTF_8) }
+                    engine.importBackup(text)
+                    AlertDialog.Builder(this)
+                        .setTitle("Wiederhergestellt")
+                        .setMessage("Die App wird jetzt beendet. Bitte danach neu öffnen.")
+                        .setCancelable(false)
+                        .setPositiveButton("OK") { _, _ ->
+                            stopService(Intent(this, ObdService::class.java))
+                            finishAffinity()
+                            Runtime.getRuntime().exit(0)
+                        }
+                        .show()
+                }
+            }
+        } catch (e: Exception) {
+            toast("Fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}")
+        }
     }
 
     // ---------- Maintenance ----------
@@ -729,7 +923,8 @@ class MainActivity : Activity(), EngineListener {
             val car = PROFILES.getOrNull(r.vehicle)?.let { "  " + it.name.split(' ').take(2).joinToString(" ") } ?: ""
             sb.append(
                 "${df.format(Date(r.startMs))}  ${fmt(r.km)} km  ${r.durationS / 60} min  " +
-                    "Ø ${r.avgPer100?.let { fmt(it) } ?: "–"}  ${fmt(r.cost, 2)} €$car\n",
+                    "Ø ${r.avgPer100?.let { fmt(it) } ?: "–"}  ${fmt(r.cost, 2)} €" +
+                    (if (r.eco >= 0) "  Eco ${r.eco}" else "") + "$car\n",
             )
         }
         AlertDialog.Builder(this)
@@ -823,6 +1018,7 @@ class MainActivity : Activity(), EngineListener {
         val autostart = check("Beim Einschalten der OttoScreen automatisch verbinden", engine.autostart)
         val openOnBoot = check("Dabei auch die App öffnen (braucht „Über anderen Apps einblenden“)", engine.openOnBoot)
         val overlay = check("Schwebende Verbrauchsanzeige über CarPlay", engine.overlay)
+        val voice = check("Sprachansagen für Warnungen", engine.voice)
 
         label("Spritpreis")
         val auto = check("Automatisch (E5, Ø 7 Tage, Tankstellen im Umkreis von 10 km)", engine.autoPrice)
@@ -832,6 +1028,8 @@ class MainActivity : Activity(), EngineListener {
             setSingleLine(true)
             box.addView(this)
         }
+        label("Preisalarm: Benachrichtigung, wenn E5 in der Nähe höchstens so viel kostet (€/l, leer = aus)")
+        val alarm = number(if (engine.alarmPrice > 0) String.format(Locale.US, "%.3f", engine.alarmPrice) else "")
         label("Spritpreis manuell / Ersatz (€/l)")
         val price = number(String.format(Locale.US, "%.3f", engine.manualPrice))
         label("Tankgröße (l)")
@@ -849,11 +1047,15 @@ class MainActivity : Activity(), EngineListener {
                 engine.autostart = autostart.isChecked
                 engine.openOnBoot = openOnBoot.isChecked
                 engine.overlay = overlay.isChecked
+                val voiceNew = voice.isChecked && !engine.voice
+                engine.voice = voice.isChecked
+                engine.alarmPrice = num(alarm)?.takeIf { it in 0.5..5.0 } ?: 0.0
                 num(price)?.takeIf { it in 0.5..5.0 }?.let { engine.manualPrice = it }
                 num(tankSize)?.takeIf { it in 20.0..150.0 }?.let { engine.tank.tankSizeL = it }
                 num(cal)?.takeIf { it in 0.5..1.5 }?.let { engine.calc.calibration = it }
                 engine.setProfile(group.checkedRadioButtonId - 1000) // also saves all settings
                 engine.refreshPrice()
+                if (voiceNew) engine.testVoice()
                 val needOverlay = engine.overlay || engine.openOnBoot
                 if (needOverlay && !Settings.canDrawOverlays(this)) {
                     toast("Bitte „Über anderen Apps einblenden“ für OBD2 Board erlauben")

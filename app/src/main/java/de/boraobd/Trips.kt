@@ -13,6 +13,10 @@ data class TripRecord(
     val cost: Double,
     /** Index of the vehicle profile, -1 = unknown (older entries). */
     val vehicle: Int = -1,
+    /** Highest coolant temperature of the drive, -1 = unknown. */
+    val maxCoolant: Int = -1,
+    /** Eco score 0-100, -1 = unknown or drive too short. */
+    val eco: Int = -1,
 ) {
     val avgPer100: Double?
         get() = if (km < 0.5) null else liters / km * 100.0
@@ -24,10 +28,12 @@ data class TripRecord(
         String.format(Locale.US, "%.3f", liters),
         String.format(Locale.US, "%.2f", cost),
         vehicle.toString(),
+        maxCoolant.toString(),
+        eco.toString(),
     ).joinToString(";")
 
     companion object {
-        const val CSV_HEADER = "start_ms;dauer_s;km;liter;kosten_eur;fahrzeug"
+        const val CSV_HEADER = "start_ms;dauer_s;km;liter;kosten_eur;fahrzeug;max_kuehlwasser;eco"
 
         fun fromCsv(line: String): TripRecord? {
             val p = line.trim().split(';')
@@ -36,6 +42,8 @@ data class TripRecord(
                 TripRecord(
                     p[0].toLong(), p[1].toLong(), p[2].toDouble(), p[3].toDouble(), p[4].toDouble(),
                     p.getOrNull(5)?.toIntOrNull() ?: -1,
+                    p.getOrNull(6)?.toIntOrNull() ?: -1,
+                    p.getOrNull(7)?.toIntOrNull() ?: -1,
                 )
             } catch (e: NumberFormatException) {
                 null
@@ -189,8 +197,15 @@ class TripStore(private val file: File) {
 
     fun append(r: TripRecord) {
         if (!file.exists()) file.writeText(TripRecord.CSV_HEADER + "\n")
+        else if (file.bufferedReader().use { it.readLine() } != TripRecord.CSV_HEADER) replaceAll(file.readText())
         file.appendText(r.toCsv() + "\n")
     }
 
     fun csv(): String = if (file.exists()) file.readText() else TripRecord.CSV_HEADER + "\n"
+
+    /** Replaces the logbook (restore from backup); only valid lines are kept. */
+    fun replaceAll(csv: String) {
+        val records = csv.lines().mapNotNull { TripRecord.fromCsv(it) }
+        file.writeText(TripRecord.CSV_HEADER + "\n" + records.joinToString("") { it.toCsv() + "\n" })
+    }
 }

@@ -119,6 +119,8 @@ data class EngineSample(
     val voltage: Double? = null,
     val milOn: Boolean? = null,
     val dtcCount: Int? = null,
+    /** Lambda probe before the catalyst in volts (only during the lambda test). */
+    val o2Volts: Double? = null,
 )
 
 /**

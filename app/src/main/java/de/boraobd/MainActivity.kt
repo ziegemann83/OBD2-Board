@@ -184,7 +184,72 @@ class MainActivity : Activity(), EngineListener {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        applyLayout(newConfig.screenWidthDp)
+        if (!inPip) applyLayout(newConfig.screenWidthDp)
+    }
+
+    // ---------- Mini window (picture-in-picture, needs no special permission) ----------
+
+    private var inPip = false
+
+    private fun pipSupported() =
+        Build.VERSION.SDK_INT >= 26 && packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+    private fun enterMiniWindow(quiet: Boolean = false) {
+        if (!pipSupported()) {
+            if (!quiet) toast("Dieses Gerät unterstützt kein Mini-Fenster (Bild-in-Bild)")
+            return
+        }
+        try {
+            enterPictureInPictureMode(
+                android.app.PictureInPictureParams.Builder().setAspectRatio(android.util.Rational(16, 9)).build(),
+            )
+        } catch (e: Exception) {
+            if (!quiet) toast("Mini-Fenster nicht möglich: ${e.message}")
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (engine.prefs.getBoolean("autoPip", false)) enterMiniWindow(quiet = true)
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
+        compact = null
+        if (inPip) {
+            bigValue.setTextSize(TypedValue.COMPLEX_UNIT_SP, 40f)
+            bigUnit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            root.removeAllViews()
+            root.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+                addView(bigValue.detached())
+                addView(bigUnit.detached())
+                addView(warnText.detached().apply { maxLines = 1 })
+            }, FrameLayout.LayoutParams(match, match))
+        } else {
+            warnText.maxLines = 2
+            applyLayout(resources.configuration.screenWidthDp)
+        }
+    }
+
+    /** Opens the "display over other apps" page; falls back to the general list or the app info. */
+    private fun openOverlaySettings() {
+        val tries = listOf(
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")),
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
+        )
+        for (i in tries) {
+            try {
+                startActivity(i)
+                return
+            } catch (_: Exception) {
+            }
+        }
+        toast("Diese Einstellung gibt es auf diesem Gerät nicht – stattdessen das Mini-Fenster nutzen (Mehr)")
     }
 
     // ---------- Permissions and connection ----------
@@ -648,6 +713,7 @@ class MainActivity : Activity(), EngineListener {
             "Aufzeichnungen (Diagramme und Karte)" to { showRecordings() },
             "Leistungsmessung (0–100, 80–120, Viertelmeile)" to { showPerf() },
             "Erfolge" to { showAchievements() },
+            "Mini-Fenster (schwebend, z. B. über CarPlay)" to { enterMiniWindow() },
             "Tankstellen in der Nähe" to { showStations() },
             "Fahrtenbuch fürs Finanzamt (Export)" to { showTaxLog() },
             "Datensicherung" to { showBackup() },
@@ -1412,6 +1478,16 @@ class MainActivity : Activity(), EngineListener {
         val autostart = check("Beim Einschalten der OttoScreen automatisch verbinden", engine.autostart)
         val openOnBoot = check("Dabei auch die App öffnen (braucht „Über anderen Apps einblenden“)", engine.openOnBoot)
         val overlay = check("Schwebende Verbrauchsanzeige über CarPlay", engine.overlay)
+        val overlayOk = Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(this)
+        box.addView(Button(this).apply {
+            isAllCaps = false
+            text = if (overlayOk) "„Über anderen Apps einblenden“: erlaubt ✓" else "„Über anderen Apps einblenden“ erlauben …"
+            setOnClickListener { openOverlaySettings() }
+        })
+        val autoPip = check(
+            "Beim Verlassen als Mini-Fenster weiterlaufen (Bild-in-Bild, ohne Sonderberechtigung)",
+            engine.prefs.getBoolean("autoPip", false),
+        )
         val voice = check("Sprachansagen für Warnungen", engine.voice)
         val record = check("Fahrten aufzeichnen (Diagramme, Karte per GPS)", engine.record)
         val greet = check("Begrüßung beim Losfahren (Batterie, Reichweite, Spritpreis)", engine.greet)
@@ -1501,7 +1577,8 @@ class MainActivity : Activity(), EngineListener {
                 engine.tankAssistKm = num(assist)?.toInt()?.coerceIn(0, 300) ?: 0
                 engine.budget = num(budget)?.takeIf { it > 0 } ?: 0.0
                 num(mass)?.toInt()?.takeIf { it in 600..3000 }?.let { engine.massKg = it }
-                engine.prefs.edit().putBoolean("autoUpdate", autoUpdate.isChecked).apply()
+                engine.prefs.edit().putBoolean("autoUpdate", autoUpdate.isChecked)
+                    .putBoolean("autoPip", autoPip.isChecked).apply()
                 engine.alarmPrice = num(alarm)?.takeIf { it in 0.5..5.0 } ?: 0.0
                 num(price)?.takeIf { it in 0.5..5.0 }?.let { engine.manualPrice = it }
                 num(tankSize)?.takeIf { it in 20.0..150.0 }?.let { engine.tank.tankSizeL = it }
@@ -1512,7 +1589,7 @@ class MainActivity : Activity(), EngineListener {
                 val needOverlay = engine.overlay || engine.openOnBoot
                 if (needOverlay && !Settings.canDrawOverlays(this)) {
                     toast("Bitte „Über anderen Apps einblenden“ für OBD2 Board erlauben")
-                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                    openOverlaySettings()
                 }
             }
             .setNegativeButton("Abbrechen", null)

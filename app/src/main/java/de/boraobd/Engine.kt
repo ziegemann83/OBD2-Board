@@ -345,7 +345,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
 
     fun startAccel() {
         accel = AccelTimer()
-        source?.speedOnly = true
+        // fast speed polling only once the car stands still (see process)
         diag.add("0–100-Messung gestartet")
         listeners.forEach { it.onAccel(AccelTimer.State.WAIT_STOP, null) }
     }
@@ -411,6 +411,9 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
                     source?.speedOnly = false
                     accel = null
                 }
+                // Fast speed polling only while ready or measuring, so normal driving
+                // while waiting for a stop keeps the full set of values.
+                if (a.state == AccelTimer.State.READY || a.state == AccelTimer.State.RUNNING) source?.speedOnly = true
                 listeners.forEach { it.onAccel(a.state, a.resultS) }
             }
         }

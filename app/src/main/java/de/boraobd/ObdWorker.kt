@@ -267,7 +267,9 @@ class ElmBluetoothSource(
         var failures = 0
         while (running) {
             handleRequests(supported)
-            val pids = if (speedOnly) arrayListOf(Pid.SPEED) else ArrayList(fast)
+            // 0-100 mode: speed as often as possible, rpm and air (pressure or MAF) every 3rd round so
+            // consumption and the trip don't run on stale values.
+            val pids = if (!speedOnly || cycle % 3 == 0) ArrayList(fast) else arrayListOf(Pid.SPEED)
             if (!speedOnly && slow.isNotEmpty()) pids.add(slow[cycle % slow.size])
             for (pid in pids) {
                 val raw = command("01" + Pid.hex(pid))

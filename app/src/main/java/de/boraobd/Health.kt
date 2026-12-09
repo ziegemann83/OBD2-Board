@@ -234,9 +234,14 @@ class EcoScore {
     private var coldHighRpmS = 0.0
     private var hardAccelS = 0.0
     private var lastSpeed: Double? = null
+    private var sinceAccelS = 99.0
+    /** Hard braking shortly after accelerating: fuel turned into brake heat. */
+    var wastedBrakes = 0
+        private set
 
     fun reset() {
         totalS = 0.0; idleS = 0.0; highRpmS = 0.0; coldHighRpmS = 0.0; hardAccelS = 0.0; lastSpeed = null
+        sinceAccelS = 99.0; wastedBrakes = 0
     }
 
     fun update(dtS: Double, rpm: Double?, speedKmh: Double?, coolant: Double?) {
@@ -249,7 +254,16 @@ class EcoScore {
         if (v < 3) idleS += dtS
         if (rpm > 3200) highRpmS += dtS
         if (rpm > 3000 && coolant != null && coolant < 60) coldHighRpmS += dtS
-        lastSpeed?.let { if ((v - it) / dtS > 9) hardAccelS += dtS } // > 2.5 m/s²
+        sinceAccelS += dtS
+        lastSpeed?.let {
+            val a = (v - it) / dtS // km/h per second
+            if (a > 9) hardAccelS += dtS // > 2.5 m/s²
+            if (a > 5) sinceAccelS = 0.0
+            if (a < -11 && sinceAccelS < 10) { // > 3 m/s² braking within 10 s of accelerating
+                wastedBrakes++
+                sinceAccelS = 99.0
+            }
+        }
         lastSpeed = v
     }
 
@@ -259,7 +273,8 @@ class EcoScore {
     fun score(): Int? {
         if (totalS < 120) return null
         val penalty = (share(idleS) - 0.10).coerceAtLeast(0.0) * 100 +
-            share(highRpmS) * 150 + share(hardAccelS) * 200 + share(coldHighRpmS) * 300
+            share(highRpmS) * 150 + share(hardAccelS) * 200 + share(coldHighRpmS) * 300 +
+            wastedBrakes * 600.0 / totalS * 2
         return (100 - penalty).coerceIn(0.0, 100.0).toInt()
     }
 
@@ -268,6 +283,7 @@ class EcoScore {
         if (share(coldHighRpmS) > 0.01) h += "kalten Motor hochgedreht"
         if (share(highRpmS) > 0.05) h += "oft über 3200 U/min – früher schalten"
         if (share(hardAccelS) > 0.03) h += "viel starkes Beschleunigen"
+        if (wastedBrakes >= 3) h += "$wastedBrakes× Gas gegeben und gleich hart gebremst – vorausschauender fahren"
         if (share(idleS) > 0.20) h += "${(share(idleS) * 100).toInt()} % der Zeit im Stand – Motor bei langem Warten aus"
         return h
     }

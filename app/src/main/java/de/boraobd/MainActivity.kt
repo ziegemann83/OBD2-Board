@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.bluetooth.BluetoothManager
+import android.content.ContentValues
 import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -19,6 +20,7 @@ import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
@@ -55,6 +57,8 @@ enum class TileKind(val label: String, val unit: String) {
     TRIM("Gemischkorrektur", "%"),
     LPH("Verbrauch", "l/h"),
     TRIP_TIME("Fahrzeit", "min"),
+    ECO("Spar-Trainer", "%"),
+    GHOST("Gegner (beste Fahrt)", "l"),
     ;
 
     companion object {
@@ -69,6 +73,8 @@ class MainActivity : Activity(), EngineListener {
         private const val REQ_PERMS = 1
         private const val REQ_BACKUP_SAVE = 2
         private const val REQ_BACKUP_LOAD = 3
+        private const val REQ_BACKUP_TREE = 4
+        private const val REQ_SCAN = 5
         /** Below this width (e.g. split screen next to CarPlay) the compact layout is used. */
         private const val COMPACT_BELOW_DP = 760
     }
@@ -83,7 +89,7 @@ class MainActivity : Activity(), EngineListener {
     private var dtcDialog: AlertDialog? = null
     private var liveDialog: AlertDialog? = null
     private var readinessDialog: AlertDialog? = null
-    private var accelDialog: AlertDialog? = null
+    private var perfDialog: AlertDialog? = null
     private var lambdaDialog: AlertDialog? = null
     private var stationsDialog: AlertDialog? = null
     private var adapterDialog: AlertDialog? = null
@@ -113,6 +119,11 @@ class MainActivity : Activity(), EngineListener {
     private val slotCaption = arrayOfNulls<TextView>(4)
     private val slotUnit = arrayOfNulls<TextView>(4)
     private var demoButton: View? = null
+    private lateinit var shiftView: ShiftLightView
+    private lateinit var ecoBar: EcoTrainerBar
+    private lateinit var coachText: TextView
+    private var nightOverlay: View? = null
+    private var nightApplied: Boolean? = null
 
     // ---------- Lifecycle ----------
 
@@ -132,6 +143,19 @@ class MainActivity : Activity(), EngineListener {
 
         val missing = neededPermissions()
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), REQ_PERMS) else connect()
+        handleIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(i: Intent?) {
+        if (i?.getBooleanExtra("showSummary", false) == true) {
+            i.removeExtra("showSummary")
+            root.post { engine.lastSummary?.let { showSummary(it) } }
+        }
     }
 
     override fun onStart() {
@@ -182,6 +206,11 @@ class MainActivity : Activity(), EngineListener {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_SCAN) {
+            if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) pickBle()
+            else toast("Ohne Berechtigung „Geräte in der Nähe“ kann die App keine BLE-Adapter suchen")
+            return
+        }
         if (requestCode != REQ_PERMS) return
         connect()
         engine.ensureGps()
@@ -199,6 +228,99 @@ class MainActivity : Activity(), EngineListener {
     }
 
     private fun pickDevice() {
+        val types = AdapterType.entries
+        val labels = arrayOf(
+            "Bluetooth (klassisch) – z. B. Ricokey, die meisten ELM327",
+            "WLAN – Adapter mit eigenem WLAN (192.168.0.10)",
+            "Bluetooth LE – z. B. Vgate iCar, Veepeak BLE, OBDLink CX",
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Wie ist der Adapter verbunden? (jetzt: ${engine.adapterType.label})")
+            .setItems(labels) { _, i ->
+                when (types[i]) {
+                    AdapterType.CLASSIC -> pickClassic()
+                    AdapterType.WIFI -> pickWifi()
+                    AdapterType.BLE -> pickBle()
+                }
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    private fun pickWifi() {
+        val field = EditText(this).apply {
+            setText(engine.wifiHost)
+            setSingleLine(true)
+            hint = WifiLink.DEFAULT
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+            addView(TextView(this@MainActivity).apply {
+                text = "Erst die OttoScreen mit dem WLAN des Adapters verbinden (meist „WiFi_OBDII“ oder „V-LINK“). " +
+                    "Adresse und Port stehen in der Anleitung, meist 192.168.0.10:35000."
+            })
+            addView(field)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("WLAN-Adapter")
+            .setView(box)
+            .setPositiveButton("Verbinden") { _, _ ->
+                engine.setWifiAdapter(field.text.toString())
+                ObdService.start(this)
+            }
+            .setNeutralButton("WLAN-Einstellungen") { _, _ -> startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    private fun pickBle() {
+        val perms = if (Build.VERSION.SDK_INT >= 31) {
+            listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }.filter { !granted(it) }
+        if (perms.isNotEmpty()) {
+            requestPermissions(perms.toTypedArray(), REQ_SCAN)
+            return
+        }
+        val bt = (getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+        if (bt == null || !bt.isEnabled) {
+            toast("Bluetooth ist aus")
+            return
+        }
+        val found = ArrayList<Pair<String, String>>()
+        val adapter = android.widget.ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, ArrayList())
+        lateinit var scan: BleScan
+        val d = AlertDialog.Builder(this)
+            .setTitle("Suche BLE-Adapter … (Zündung an)")
+            .setAdapter(adapter) { _, i ->
+                scan.stop()
+                engine.setAdapter(found[i].first, AdapterType.BLE)
+                ObdService.start(this)
+            }
+            .setNegativeButton("Abbrechen", null)
+            .create()
+        scan = BleScan(bt) { dev, name ->
+            runOnUiThread {
+                found.add(dev.address to name)
+                adapter.add("$name  (${dev.address})")
+            }
+        }
+        d.setOnDismissListener { scan.stop() }
+        d.show()
+        if (!scan.start()) {
+            d.dismiss()
+            toast("BLE-Suche nicht möglich")
+            return
+        }
+        root.postDelayed({
+            scan.stop()
+            if (d.isShowing) d.setTitle(if (found.isEmpty()) "Nichts gefunden – Zündung an?" else "BLE-Adapter wählen")
+        }, 12000)
+    }
+
+    private fun pickClassic() {
         if (!engine.hasBtPermission()) {
             requestPermissions(neededPermissions().toTypedArray(), REQ_PERMS)
             return
@@ -237,6 +359,12 @@ class MainActivity : Activity(), EngineListener {
     override fun onTripChanged() = updateTrip()
 
     override fun onTripFinished(r: TripRecord) {
+        val sum = engine.lastSummary
+        if (sum != null && sum.record.startMs == r.startMs && r.km >= 0.3 && !engine.isDemo) {
+            showSummary(sum)
+            updateTrip()
+            return
+        }
         val eco = if (r.eco >= 0) ", Eco ${r.eco}/100" else ""
         val hints = engine.lastEcoHints.takeIf { it.isNotEmpty() }?.joinToString(", ", prefix = "\nTipp: ") ?: ""
         toast("Fahrt gespeichert: ${fmt(r.km)} km, Ø ${r.avgPer100?.let { fmt(it) } ?: "–"} l/100 km, ${fmt(r.cost, 2)} €$eco$hints")
@@ -267,6 +395,8 @@ class MainActivity : Activity(), EngineListener {
     }
 
     override fun onSettingsChanged() {
+        shiftView.visibility = if (engine.shiftLight) View.VISIBLE else View.GONE
+        applyNight()
         priceText.text = engine.priceLabel()
         profileText.text = PROFILES[engine.profileIndex].name
         updateDemoButton()
@@ -308,18 +438,20 @@ class MainActivity : Activity(), EngineListener {
         d.setMessage(sb.toString().trimEnd())
     }
 
-    override fun onAccel(state: AccelTimer.State, resultS: Double?) {
-        val d = accelDialog ?: return
-        d.setMessage(
-            when (state) {
-                AccelTimer.State.WAIT_STOP -> "Bitte anhalten …"
-                AccelTimer.State.READY -> "Bereit – losfahren, wenn es sicher und erlaubt ist."
-                AccelTimer.State.RUNNING -> "Messung läuft …"
-                AccelTimer.State.DONE -> "0–100 km/h: ${resultS?.let { fmt(it) } ?: "–"} s\n" +
-                    "Bestwert: ${engine.bestAccel()?.let { fmt(it) } ?: "–"} s\n\n" +
-                    "Genauigkeit etwa ±0,3 s (die K-Leitung liefert nur wenige Messpunkte pro Sekunde)."
-            },
-        )
+    override fun onPerf(run: PerfRun) {
+        val d = perfDialog ?: return
+        d.setMessage(perfText(run))
+    }
+
+    private fun perfText(run: PerfRun): String {
+        if (run.state != PerfRun.State.DONE) return run.hint()
+        val sb = StringBuilder()
+        sb.append("${run.mode.label}: ${run.resultS?.let { fmt(it) } ?: "–"} s\n")
+        if (run.mode == PerfMode.QUARTER) run.trapKmh?.let { sb.append("Endgeschwindigkeit: ${it.toInt()} km/h\n") }
+        run.maxPowerPs?.let { sb.append("Leistung am Rad ca. ${it.toInt()} PS (grobe Schätzung)\n") }
+        sb.append("Bestwert: ${engine.bestPerf(run.mode)?.let { fmt(it) } ?: "–"} s\n\n")
+        sb.append("Genauigkeit etwa ±0,3 s (die K-Leitung liefert nur wenige Messpunkte pro Sekunde).")
+        return sb.toString()
     }
 
     // ---------- Live display ----------
@@ -335,6 +467,27 @@ class MainActivity : Activity(), EngineListener {
 
     private fun render(st: LiveState) {
         val s = st.sample
+        if (engine.shiftLight) shiftView.set(st.shiftLeds, st.shiftFlash)
+        ecoBar.ratio = st.ecoRatio
+        val coach = ArrayList<String>()
+        st.ecoRatio?.let { r ->
+            val pct = kotlin.math.round((r - 1) * 100).toInt()
+            coach += when {
+                kotlin.math.abs(pct) < 3 -> "wie sonst"
+                pct < 0 -> "${-pct} % sparsamer als sonst"
+                else -> "$pct % mehr als sonst"
+            }
+        }
+        st.ghostDeltaL?.let { g -> coach += "Gegner " + (if (g <= 0) "−" else "+") + fmt(kotlin.math.abs(g), 2) + " l" }
+        coachText.text = if (coach.isEmpty()) "Spar-Trainer lernt noch …" else coach.joinToString(" · ")
+        coachText.setTextColor(
+            when {
+                st.ecoRatio == null -> Theme.MUTED
+                st.ecoRatio < 0.97 -> Theme.GREEN
+                st.ecoRatio > 1.15 -> Theme.RED
+                else -> Theme.TEXT
+            },
+        )
         for (i in 0 until 4) {
             val (txt, color) = tileValue(TileKind.of(engine.tiles[i]), st)
             slotValue[i]?.text = txt
@@ -424,6 +577,18 @@ class MainActivity : Activity(), EngineListener {
             fuelBar.fraction = 0.0
         }
         fuelBar.invalidate()
+        applyNight()
+    }
+
+    /** Night mode: darker screen and window brightness, by sun position or setting. */
+    private fun applyNight() {
+        val night = engine.isNight()
+        if (nightApplied == night) return
+        nightApplied = night
+        nightOverlay?.visibility = if (night) View.VISIBLE else View.GONE
+        window.attributes = window.attributes.apply {
+            screenBrightness = if (night) 0.12f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
     }
 
     // ---------- Dialog helpers ----------
@@ -470,42 +635,33 @@ class MainActivity : Activity(), EngineListener {
     // ---------- More menu ----------
 
     private fun showMore() {
-        val items = arrayOf(
-            "Live-Werte (alles, was das Auto liefert)",
-            "AU-/TÜV-Check (Prüfbereitschaft)",
-            "Wartung",
-            "0–100 km/h messen",
-            "Statistik",
-            "Fahrzeug-Check (Thermostat, Batterie, Lambdasonde)",
-            "Tankstellen in der Nähe",
-            "Diagnose-Protokoll",
-            "Datensicherung",
-            "OBD-Adapter wählen",
-            "Aufzeichnungen (Diagramme und Karte)",
-            "Adapter-Check (Klon? Wie schnell?)",
-            "Kacheln anpassen",
-            "Nach Updates suchen (installiert: ${Updater.localVersion(this)})",
+        val entries = listOf<Pair<String, () -> Unit>>(
+            "Live-Werte (alles, was das Auto liefert)" to { showLiveValues() },
+            "AU-/TÜV-Check (Prüfbereitschaft)" to { showReadiness() },
+            "Wartung, Ölwechsel und HU" to { showMaintenance() },
+            "Fahrzeug-Check (Leerlauf, Thermostat, Batterie, Lambda)" to { showChecks() },
+            "Motorgesundheit über Zeit" to { showHealth() },
+            "Fehler-Historie" to { showDtcHistory() },
+            "Statistik und Budget" to { showStats() },
+            "Meine Strecken" to { showRoutes() },
+            "Verbrauchs-Karte (wo du viel verbrauchst)" to { showHeatmap() },
+            "Aufzeichnungen (Diagramme und Karte)" to { showRecordings() },
+            "Leistungsmessung (0–100, 80–120, Viertelmeile)" to { showPerf() },
+            "Erfolge" to { showAchievements() },
+            "Tankstellen in der Nähe" to { showStations() },
+            "Fahrtenbuch fürs Finanzamt (Export)" to { showTaxLog() },
+            "Datensicherung" to { showBackup() },
+            "OBD-Adapter wählen (Bluetooth, WLAN, BLE)" to { pickDevice() },
+            "Adapter-Check (Klon? Wie schnell?)" to { showAdapterCheck() },
+            "Diagnose-Protokoll" to { showDiag() },
+            "Kacheln anpassen" to {
+                toast("Eine Kachel (z. B. Geschwindigkeit) lange drücken und auswählen, was sie zeigen soll.")
+            },
+            "Nach Updates suchen (installiert: ${Updater.localVersion(this)})" to { checkUpdate(manual = true) },
         )
         AlertDialog.Builder(this)
             .setTitle("Mehr")
-            .setItems(items) { _, i ->
-                when (i) {
-                    0 -> showLiveValues()
-                    1 -> showReadiness()
-                    2 -> showMaintenance()
-                    3 -> showAccel()
-                    4 -> showStats()
-                    5 -> showChecks()
-                    6 -> showStations()
-                    7 -> showDiag()
-                    8 -> showBackup()
-                    9 -> pickDevice()
-                    10 -> showRecordings()
-                    11 -> showAdapterCheck()
-                    12 -> toast("Eine Kachel (z. B. Geschwindigkeit) lange drücken und auswählen, was sie zeigen soll.")
-                    13 -> checkUpdate(manual = true)
-                }
-            }
+            .setItems(entries.map { it.first }.toTypedArray()) { _, i -> entries[i].second() }
             .setNegativeButton("Schließen", null)
             .show()
     }
@@ -524,20 +680,30 @@ class MainActivity : Activity(), EngineListener {
         }
     }
 
-    private fun showAccel() {
+    private fun showPerf() {
         if (!needConnection()) return
+        val modes = PerfMode.entries
+        val labels = modes.map { m -> m.label + (engine.bestPerf(m)?.let { "   (Bestwert ${fmt(it)} s)" } ?: "") }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Leistungsmessung")
+            .setItems(labels) { _, i -> startPerf(modes[i]) }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    private fun startPerf(mode: PerfMode) {
         val d = AlertDialog.Builder(this)
-            .setTitle("0–100 km/h")
-            .setMessage("Bitte anhalten …")
+            .setTitle(mode.label)
+            .setMessage("Nur wo es sicher und erlaubt ist.\n\n" + PerfRun(mode).hint())
             .setPositiveButton("Beenden", null)
             .create()
         d.setOnDismissListener {
-            accelDialog = null
-            engine.cancelAccel()
+            perfDialog = null
+            engine.cancelPerf()
         }
         d.show()
-        accelDialog = d
-        engine.startAccel()
+        perfDialog = d
+        engine.startPerf(mode)
     }
 
     private fun showDiag() {
@@ -624,7 +790,9 @@ class MainActivity : Activity(), EngineListener {
 
     private fun showChecks() {
         val sb = StringBuilder()
-        sb.append("THERMOSTAT\n")
+        sb.append("LEERLAUF (Drosselklappe)\n")
+        sb.append(engine.idleVerdict() ?: "Noch keine Messung – braucht etwas Leerlauf mit warmem Motor (über 80 °C).")
+        sb.append("\n\nTHERMOSTAT\n")
         sb.append(engine.thermostatVerdict() ?: "Noch keine Messung – braucht einen Kaltstart (unter 40 °C) mit Fahrt bis 80 °C.")
         sb.append("\n\nBATTERIE UND LICHTMASCHINE\n")
         val batt = engine.batteryVerdicts()
@@ -759,6 +927,13 @@ class MainActivity : Activity(), EngineListener {
         if (resultCode != RESULT_OK || uri == null) return
         try {
             when (requestCode) {
+                REQ_BACKUP_TREE -> {
+                    contentResolver.takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                    )
+                    engine.setBackupFolder(uri)
+                    toast(engine.autoBackup(force = true)?.let { "Sicherung fehlgeschlagen: $it" } ?: "Automatische Sicherung eingerichtet – erste Sicherung gespeichert")
+                }
                 REQ_BACKUP_SAVE -> {
                     contentResolver.openOutputStream(uri, "wt")!!.use { it.write(engine.exportBackup().toByteArray()) }
                     toast("Sicherung gespeichert")
@@ -886,7 +1061,33 @@ class MainActivity : Activity(), EngineListener {
             hint = "z. B. 187500"
         }
         box.addView(odoField)
+        box.addView(TextView(this).apply {
+            text = "HU fällig (Monat/Jahr, z. B. 05/2027):"
+            setPadding(0, dp(12), 0, 0)
+        })
+        val huField = EditText(this).apply {
+            setText(engine.huText())
+            hint = "MM/JJJJ"
+            setSingleLine(true)
+        }
+        box.addView(huField)
+        engine.hu()?.let { (mo, y) ->
+            val days = Hu.daysLeft(mo, y, System.currentTimeMillis())
+            box.addView(TextView(this).apply {
+                text = if (days < 0) "HU überfällig!" else "noch $days Tage"
+                setTextColor(if (days < 30) Theme.AMBER else Theme.MUTED)
+            })
+        }
+        var oilChanged = false
         val rows = m.items.map { item ->
+            if (item.id == "oil") engine.oilWear()?.let { (eff, real, interval) ->
+                box.addView(TextView(this).apply {
+                    text = "Ölwechsel nach Belastung: ${eff.toInt()} von $interval km verbraucht " +
+                        "(${real.toInt()} km gefahren – Kurzstrecken und kalte Fahrten zählen mehr)"
+                    setTextColor(if (eff >= interval * 0.9) Theme.AMBER else Theme.MUTED)
+                    setPadding(0, dp(14), 0, 0)
+                })
+            }
             box.addView(TextView(this).apply {
                 val rest = if (engine.hasOdometer()) m.remainingKm(item, odo) else null
                 text = "${item.name} – alle ${item.intervalKm} km\n" + when {
@@ -911,7 +1112,12 @@ class MainActivity : Activity(), EngineListener {
                 isAllCaps = false
                 setOnClickListener {
                     val now = odoField.text.toString().toDoubleOrNull()
-                    if (now == null) toast("Erst den Kilometerstand eintragen") else done.setText(now.toLong().toString())
+                    if (now == null) {
+                        toast("Erst den Kilometerstand eintragen")
+                    } else {
+                        done.setText(now.toLong().toString())
+                        if (item.id == "oil") oilChanged = true
+                    }
                 }
             }
             box.addView(LinearLayout(this).apply {
@@ -938,6 +1144,9 @@ class MainActivity : Activity(), EngineListener {
                     interval.text.toString().toIntOrNull()?.takeIf { it in 1000..300000 }?.let { item.intervalKm = it }
                 }
                 engine.saveMaintenance(m)
+                val hu = huField.text.toString()
+                if (hu.isBlank() || Hu.parse(hu) != null) engine.setHu(hu) else toast("HU-Datum nicht erkannt (Format 05/2027)")
+                if (oilChanged) engine.markOilChanged()
             }
             .setNegativeButton("Abbrechen", null)
             .show()
@@ -964,7 +1173,19 @@ class MainActivity : Activity(), EngineListener {
             val (hi, hp) = ranking.last()
             sb.append(String.format(Locale.GERMANY, "Teuerste Zeit: %02d–%02d Uhr  Ø %.3f €\n", hi, (hi + 1) % 24, hp))
         }
-        engine.bestAccel()?.let { sb.append("\nBestwert 0–100 km/h: ${fmt(it)} s\n") }
+        val month = engine.monthCost()
+        sb.append("\nSpritkosten diesen Monat: ${fmt(month, 2)} €")
+        if (engine.budget > 0) {
+            sb.append(" von ${fmt(engine.budget, 0)} € Budget (${(month / engine.budget * 100).toInt()} %)\n")
+            val c = java.util.Calendar.getInstance()
+            val day = c.get(java.util.Calendar.DAY_OF_MONTH)
+            val days = c.getActualMaximum(java.util.Calendar.DAY_OF_MONTH)
+            if (day >= 5) sb.append("Hochgerechnet auf den Monat: ${fmt(month / day * days, 0)} €\n")
+        } else {
+            sb.append("\n(Monatsbudget in den Einstellungen festlegen)\n")
+        }
+        PerfMode.entries.forEach { m -> engine.bestPerf(m)?.let { sb.append("\nBestwert ${m.label}: ${fmt(it)} s") } }
+        engine.bestPower()?.let { sb.append("\nLeistung am Rad (geschätzt): ca. ${it.toInt()} PS") }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(TextView(this@MainActivity).apply {
@@ -1075,9 +1296,34 @@ class MainActivity : Activity(), EngineListener {
                     (if (r.eco >= 0) "  Eco ${r.eco}" else "") + "$car\n",
             )
         }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(monoText(sb.toString().substringBefore("\nLetzte Fahrten:")))
+            addView(TextView(this@MainActivity).apply {
+                text = "Letzte Fahrten – antippen für Zweck (privat/dienstlich):"
+                setPadding(dp(24), dp(4), dp(24), dp(4))
+                setTextColor(Theme.MUTED)
+            })
+        }
+        val metas = engine.metas()
+        records.takeLast(50).asReversed().forEach { r ->
+            val m = metas[r.startMs]
+            val cat = m?.takeIf { it.category != 0 || it.purpose.isNotEmpty() }
+                ?.let { "  [" + TripMeta.CATEGORIES[it.category] + (if (it.purpose.isNotEmpty()) ": ${it.purpose}" else "") + "]" } ?: ""
+            val route = m?.takeIf { it.startAddr.isNotEmpty() }?.let { "\n   ${it.startAddr} → ${it.endAddr}" } ?: ""
+            box.addView(monoText(
+                "${df.format(Date(r.startMs))}  ${fmt(r.km)} km  Ø ${r.avgPer100?.let { fmt(it) } ?: "–"}  ${fmt(r.cost, 2)} €" +
+                    (if (r.eco >= 0) "  Eco ${r.eco}" else "") + cat + route,
+            ).apply {
+                setTextIsSelectable(false)
+                setPadding(dp(24), dp(6), dp(24), dp(6))
+                background = ripple(4)
+                setOnClickListener { editTripPurpose(r) }
+            })
+        }
         AlertDialog.Builder(this)
             .setTitle("Fahrtenbuch")
-            .setView(ScrollView(this).apply { addView(monoText(sb.toString())) })
+            .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Schließen", null)
             .setNeutralButton("Als CSV teilen") { _, _ -> share("Fahrtenbuch OBD2 Board", engine.store.csv()) }
             .show()
@@ -1168,6 +1414,53 @@ class MainActivity : Activity(), EngineListener {
         val overlay = check("Schwebende Verbrauchsanzeige über CarPlay", engine.overlay)
         val voice = check("Sprachansagen für Warnungen", engine.voice)
         val record = check("Fahrten aufzeichnen (Diagramme, Karte per GPS)", engine.record)
+        val greet = check("Begrüßung beim Losfahren (Batterie, Reichweite, Spritpreis)", engine.greet)
+        val shift = check("Schaltblitz", engine.shiftLight)
+        label("Schaltpunkt (U/min)")
+        val shiftRpm = number(engine.shiftRpm.toString())
+        label("Nachtmodus")
+        val night = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            listOf("automatisch", "immer", "aus").forEachIndexed { i, t ->
+                addView(RadioButton(this@MainActivity).apply {
+                    id = 2000 + i
+                    text = t
+                })
+            }
+            this.check(2000 + engine.nightMode)
+        }
+        box.addView(night)
+        label("Tank-Assistent: günstigste Tankstelle ansagen unter … km Reichweite (0 = aus)")
+        val assist = number(engine.tankAssistKm.toString())
+        label("Monatsbudget Sprit in € (leer = aus)")
+        val budget = number(if (engine.budget > 0) engine.budget.toInt().toString() else "")
+        label("Fahrzeuggewicht mit Fahrer in kg (für die Leistungsschätzung)")
+        val mass = number(engine.massKg.toString())
+        label("Automatische Sicherung (täglich in einen Ordner, z. B. Google Drive oder USB)")
+        val backupBtn = Button(this).apply {
+            isAllCaps = false
+            text = engine.backupFolder()?.let { "Ordner gewählt – ändern/aus" } ?: "Ordner wählen"
+            setOnClickListener {
+                if (engine.backupFolder() != null) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Automatische Sicherung")
+                        .setItems(arrayOf("Anderen Ordner wählen", "Jetzt sichern", "Ausschalten")) { _, i ->
+                            when (i) {
+                                0 -> chooseBackupFolder()
+                                1 -> toast(engine.autoBackup(force = true)?.let { "Fehlgeschlagen: $it" } ?: "Gesichert")
+                                2 -> {
+                                    engine.setBackupFolder(null)
+                                    text = "Ordner wählen"
+                                }
+                            }
+                        }
+                        .show()
+                } else {
+                    chooseBackupFolder()
+                }
+            }
+            box.addView(this)
+        }
         val autoUpdate = check("Täglich nach App-Updates suchen", engine.prefs.getBoolean("autoUpdate", true))
 
         label("Spritpreis")
@@ -1200,6 +1493,14 @@ class MainActivity : Activity(), EngineListener {
                 val voiceNew = voice.isChecked && !engine.voice
                 engine.voice = voice.isChecked
                 engine.record = record.isChecked
+                engine.greet = greet.isChecked
+                engine.shiftLight = shift.isChecked
+                num(shiftRpm)?.toInt()?.takeIf { it in 1500..7000 }?.let { engine.shiftRpm = it }
+                engine.nightMode = (night.checkedRadioButtonId - 2000).coerceIn(0, 2)
+                nightApplied = null
+                engine.tankAssistKm = num(assist)?.toInt()?.coerceIn(0, 300) ?: 0
+                engine.budget = num(budget)?.takeIf { it > 0 } ?: 0.0
+                num(mass)?.toInt()?.takeIf { it in 600..3000 }?.let { engine.massKg = it }
                 engine.prefs.edit().putBoolean("autoUpdate", autoUpdate.isChecked).apply()
                 engine.alarmPrice = num(alarm)?.takeIf { it in 0.5..5.0 } ?: 0.0
                 num(price)?.takeIf { it in 0.5..5.0 }?.let { engine.manualPrice = it }
@@ -1216,6 +1517,297 @@ class MainActivity : Activity(), EngineListener {
             }
             .setNegativeButton("Abbrechen", null)
             .show()
+    }
+
+    // ---------- Trip end summary ----------
+
+    private fun showSummary(t: TripSummary) {
+        if (isFinishing) return
+        val r = t.record
+        val sb = StringBuilder()
+        sb.append("${fmt(r.km)} km in ${r.durationS / 60} min\n")
+        sb.append("Ø ${r.avgPer100?.let { fmt(it) } ?: "–"} l/100 km · ${fmt(r.liters, 2)} l · ${fmt(r.cost, 2)} €\n")
+        if (r.eco >= 0) sb.append("Eco-Note ${r.eco}/100\n")
+        t.comparison?.let { sb.append("\n$it\n") }
+        t.ghost?.let { sb.append("$it\n") }
+        if (t.hints.isNotEmpty()) sb.append("\nTipps:\n").append(t.hints.joinToString("\n") { "• $it" }).append('\n')
+        if (t.achievements.isNotEmpty()) {
+            sb.append("\nNeuer Erfolg:\n").append(t.achievements.joinToString("\n") { "★ ${it.title} – ${it.description}" }).append('\n')
+        }
+        val text = sb.toString().trimEnd()
+        AlertDialog.Builder(this)
+            .setTitle("Fahrt beendet")
+            .setMessage(text)
+            .setPositiveButton("OK", null)
+            .setNeutralButton("Kosten teilen") { _, _ ->
+                val items = (2..5).map { Coach.split(r.cost, it) }.toTypedArray()
+                AlertDialog.Builder(this).setTitle("Kosten teilen (${fmt(r.cost, 2)} €)").setItems(items, null)
+                    .setPositiveButton("OK", null).show()
+            }
+            .setNegativeButton("Als Bild teilen") { _, _ -> shareSummaryImage(text) }
+            .show()
+    }
+
+    /** Draws the summary as a picture and shares it (Android 10+, otherwise as text). */
+    private fun shareSummaryImage(text: String) {
+        if (Build.VERSION.SDK_INT < 29) {
+            share("Meine Fahrt", text)
+            return
+        }
+        val w = 1080
+        val lines = text.lines()
+        val h = 220 + lines.size * 56
+        val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        val c = android.graphics.Canvas(bmp)
+        c.drawColor(Theme.BG)
+        val head = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = Theme.GREEN
+            textSize = 64f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val body = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = Theme.TEXT
+            textSize = 40f
+        }
+        c.drawText("OBD2 Board · Fahrt", 60f, 110f, head)
+        lines.forEachIndexed { i, l -> c.drawText(l, 60f, 200f + i * 56, body) }
+        try {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "obd2-board-fahrt-${System.currentTimeMillis()}.png")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/OBD2 Board")
+            }
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
+            contentResolver.openOutputStream(uri)!!.use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            val send = Intent(Intent.ACTION_SEND).setType("image/png").putExtra(Intent.EXTRA_STREAM, uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(Intent.createChooser(send, "Fahrt teilen"))
+        } catch (e: Exception) {
+            share("Meine Fahrt", text)
+        }
+    }
+
+    // ---------- Engine health ----------
+
+    private fun showHealth() {
+        val entries = engine.health()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val hints = HealthTrend.hints(entries)
+        box.addView(TextView(this).apply {
+            text = when {
+                entries.size < 8 -> "Die App sammelt nach jeder Fahrt ein paar Kennwerte des Motors (bisher ${entries.size}). " +
+                    "Ab etwa 8 Fahrten erkennt sie Veränderungen."
+                hints.isEmpty() -> "✓ Keine auffälligen Veränderungen."
+                else -> hints.joinToString("\n\n") { "⚠ $it" }
+            }
+            setTextColor(if (hints.isEmpty()) Theme.TEXT else Theme.AMBER)
+            setPadding(dp(8), 0, dp(8), dp(8))
+        })
+        HealthValue.entries.forEach { v ->
+            box.addView(SeriesChart(this).apply {
+                title = v.label
+                unit = v.unit
+                points = entries.mapNotNull { e -> v.get(e)?.let { e.ms to it } }
+            }, lp(match, dp(150)).apply { topMargin = dp(10) })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Motorgesundheit – ${PROFILES[engine.profileIndex].name}")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Schließen", null)
+            .show()
+    }
+
+    // ---------- Fault history ----------
+
+    private fun showDtcHistory() {
+        val list = engine.dtcHistory.entries
+        val df = SimpleDateFormat("dd.MM.yyyy", Locale.GERMANY)
+        val sb = StringBuilder()
+        if (list.isEmpty()) sb.append("Noch keine Fehler aufgetreten (seit es die Historie gibt).")
+        list.forEach { e ->
+            sb.append("${e.code} – ${DtcInfo.describe(e.code)}\n")
+            sb.append("  erstmals ${df.format(Date(e.firstMs))}")
+            if (e.firstKm > 0) sb.append(" bei ${e.firstKm.toLong()} km")
+            sb.append(", zuletzt ${df.format(Date(e.lastMs))}, ${e.count}× aufgetreten\n")
+            if (e.freeze.isNotEmpty()) sb.append("  Freeze Frame: ${e.freeze}\n")
+            sb.append('\n')
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Fehler-Historie")
+            .setView(ScrollView(this).apply { addView(monoText(sb.toString().trimEnd()).apply { typeface = Typeface.DEFAULT }) })
+            .setPositiveButton("Schließen", null)
+            .setNeutralButton("Teilen") { _, _ -> share("Fehler-Historie", sb.toString()) }
+            .setNegativeButton("Leeren") { _, _ ->
+                AlertDialog.Builder(this).setTitle("Historie löschen?")
+                    .setMessage("Der Fehlerspeicher im Auto bleibt unverändert.")
+                    .setPositiveButton("Löschen") { _, _ -> engine.clearDtcHistory() }
+                    .setNegativeButton("Abbrechen", null).show()
+            }
+            .show()
+    }
+
+    // ---------- Routes ----------
+
+    private fun showRoutes() {
+        val routes = engine.routes()
+        if (routes.isEmpty()) {
+            toast("Noch keine Strecke mehrfach gefahren. Die App erkennt Strecken an Start und Ziel (GPS).")
+            return
+        }
+        val df = SimpleDateFormat("dd.MM. HH:mm", Locale.GERMANY)
+        val sb = StringBuilder()
+        routes.take(10).forEach { r ->
+            sb.append("${r.name}\n")
+            sb.append("  ${r.count} Fahrten, Ø ${fmt(r.avgKm)} km\n")
+            r.bestConsumption?.let { (t, _) -> sb.append("  sparsamste: ${df.format(Date(t.startMs))}, ${t.avgPer100?.let { fmt(it) }} l/100 km\n") }
+            r.fastest?.let { (t, _) -> sb.append("  schnellste: ${df.format(Date(t.startMs))}, ${t.durationS / 60} min\n") }
+            r.byTimeOfDay().forEach { (label, min, per100) ->
+                sb.append("  $label: Ø ${min.toInt()} min" + (per100?.let { ", ${fmt(it)} l/100 km" } ?: "") + "\n")
+            }
+            sb.append('\n')
+        }
+        sb.append("Auf bekannten Strecken fährst du automatisch gegen deine sparsamste Fahrt " +
+            "(Kachel „Gegner“ oder Anzeige unter dem Verbrauch).")
+        AlertDialog.Builder(this)
+            .setTitle("Meine Strecken")
+            .setView(ScrollView(this).apply { addView(monoText(sb.toString()).apply { typeface = Typeface.DEFAULT }) })
+            .setPositiveButton("Schließen", null)
+            .show()
+    }
+
+    // ---------- Heat map ----------
+
+    private fun showHeatmap() {
+        val map = HeatMapView(this)
+        val info = TextView(this).apply {
+            text = "Lade Aufzeichnungen …"
+            setPadding(dp(16), dp(4), dp(16), dp(4))
+            setTextColor(Theme.MUTED)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(info)
+            addView(map, lp(match, (resources.displayMetrics.heightPixels * 0.62).toInt()))
+        }
+        val d = AlertDialog.Builder(this)
+            .setTitle("Verbrauchs-Karte")
+            .setView(box)
+            .setPositiveButton("Schließen", null)
+            .setNeutralButton("−", null)
+            .setNegativeButton("+", null)
+            .create()
+        d.show()
+        d.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener { map.zoom(-1) }
+        d.getButton(DialogInterface.BUTTON_NEGATIVE).setOnClickListener { map.zoom(1) }
+        engine.recorder.flush()
+        val files = engine.recorder.list().filter { !it.name.contains("demo") }
+        Thread {
+            val grid = HeatGrid()
+            files.forEach { f ->
+                Recorder.read(f).forEach { row ->
+                    val c = row.per100()
+                    if (row.lat != null && row.lng != null && c != null) grid.add(row.lat, row.lng, c)
+                }
+            }
+            val cells = grid.cells()
+            runOnUiThread {
+                map.cells = cells
+                info.text = if (cells.isEmpty()) "Noch zu wenige Fahrten mit GPS."
+                else "${files.size} Fahrten · Farbe = Ø Verbrauch (grün sparsam, rot viel). Verschieben mit dem Finger, zoomen mit zwei Fingern oder +/−."
+            }
+        }.start()
+    }
+
+    // ---------- Achievements ----------
+
+    private fun showAchievements() {
+        val have = engine.achievements()
+        val sb = StringBuilder("${have.size} von ${Achievements.ALL.size} freigeschaltet\n\n")
+        Achievements.ALL.forEach { a ->
+            sb.append(if (a.id in have) "★ " else "☆ ").append(a.title).append("\n   ").append(a.description).append("\n")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Erfolge")
+            .setView(ScrollView(this).apply { addView(monoText(sb.toString().trimEnd()).apply { typeface = Typeface.DEFAULT }) })
+            .setPositiveButton("Schließen", null)
+            .show()
+    }
+
+    // ---------- Tax logbook ----------
+
+    private fun showTaxLog() {
+        AlertDialog.Builder(this)
+            .setTitle("Fahrtenbuch fürs Finanzamt")
+            .setMessage(
+                "Exportiert alle Fahrten mit Datum, Uhrzeit, km-Stand, Strecke, Art (privat / dienstlich / Arbeitsweg), " +
+                    "Zweck und Adressen als Tabelle (CSV, öffnet in Excel).\n\n" +
+                    "Zweck und Art trägst du im Fahrtenbuch ein: „Fahrten“ → Fahrt antippen.\n\n" +
+                    "Wichtig: Das ist eine Hilfe, kein vom Finanzamt anerkanntes elektronisches Fahrtenbuch " +
+                    "(dafür muss es nachträglich unveränderbar sein). Den km-Stand bitte unter Wartung " +
+                    "vom Tacho übernehmen.",
+            )
+            .setPositiveButton("Exportieren") { _, _ ->
+                share("Fahrtenbuch", TripMeta.taxCsv(engine.store.load(), engine.metas()))
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    private fun editTripPurpose(r: TripRecord) {
+        val m = engine.metas()[r.startMs] ?: TripMeta(r.startMs)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+        }
+        val group = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            TripMeta.CATEGORIES.forEachIndexed { i, c ->
+                addView(RadioButton(this@MainActivity).apply {
+                    id = 3000 + i
+                    text = c
+                })
+            }
+            this.check(3000 + m.category.coerceIn(0, 2))
+        }
+        box.addView(group)
+        val purpose = EditText(this).apply {
+            setText(m.purpose)
+            hint = "Zweck / Kunde (z. B. Termin Firma Müller)"
+            setSingleLine(true)
+        }
+        box.addView(purpose)
+        if (m.startAddr.isNotEmpty()) {
+            box.addView(TextView(this).apply {
+                text = "${m.startAddr} → ${m.endAddr}"
+                setTextColor(Theme.MUTED)
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Fahrt " + SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.GERMANY).format(Date(r.startMs)))
+            .setView(box)
+            .setPositiveButton("Speichern") { _, _ ->
+                engine.setTripPurpose(r.startMs, group.checkedRadioButtonId - 3000, purpose.text.toString().trim())
+                toast("Gespeichert")
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    private fun chooseBackupFolder() {
+        try {
+            startActivityForResult(
+                Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+                ),
+                REQ_BACKUP_TREE,
+            )
+        } catch (e: Exception) {
+            toast("Ordnerauswahl wird auf diesem Gerät nicht unterstützt")
+        }
     }
 
     // ---------- Layout (code only, no XML) ----------
@@ -1362,6 +1954,12 @@ class MainActivity : Activity(), EngineListener {
         rangeText = text(24f, num = true).apply { text = "–" }
         rangeSub = text(14f, Theme.MUTED)
         fuelBar = FillBar(this)
+        shiftView = ShiftLightView(this).apply { visibility = if (engine.shiftLight) View.VISIBLE else View.GONE }
+        ecoBar = EcoTrainerBar(this)
+        coachText = text(14f, Theme.MUTED).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
         for (i in 0 until 4) {
             slotValue[i] = text(26f, num = true).apply { text = "–" }
             slotCaption[i] = caption("", 11f)
@@ -1379,6 +1977,13 @@ class MainActivity : Activity(), EngineListener {
         bigUnit.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (c) 20f else 24f)
         root.removeAllViews()
         root.addView(if (c) buildCompact() else buildWide())
+        nightOverlay = View(this).apply {
+            setBackgroundColor(Color.argb(110, 0, 0, 0))
+            isClickable = false
+            isFocusable = false
+            visibility = if (nightApplied == true) View.VISIBLE else View.GONE
+        }
+        root.addView(nightOverlay, FrameLayout.LayoutParams(match, match))
         updateDemoButton()
         if (warnText.visibility != View.VISIBLE) warnText.visibility = if (c) View.GONE else View.INVISIBLE
     }
@@ -1469,6 +2074,23 @@ class MainActivity : Activity(), EngineListener {
                 val t = engine.trip
                 (if (t.active) "${(System.currentTimeMillis() - t.startMs) / 60000}" else "–") to Theme.TEXT
             }
+            TileKind.ECO -> {
+                val r = st.ecoRatio
+                (r?.let { val p = kotlin.math.round((it - 1) * 100).toInt(); (if (p > 0) "+" else "") + p } ?: "–") to when {
+                    r == null -> Theme.MUTED
+                    r < 0.97 -> Theme.GREEN
+                    r > 1.15 -> Theme.RED
+                    else -> Theme.TEXT
+                }
+            }
+            TileKind.GHOST -> {
+                val g = st.ghostDeltaL
+                (g?.let { (if (it > 0) "+" else "") + fmt(it, 2) } ?: "–") to when {
+                    g == null -> Theme.MUTED
+                    g <= 0 -> Theme.GREEN
+                    else -> Theme.RED
+                }
+            }
         }
     }
 
@@ -1496,6 +2118,13 @@ class MainActivity : Activity(), EngineListener {
             leftMargin = dp(14)
             bottomMargin = dp(10)
         })
+    }
+
+    private fun coachRow() = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        addView(ecoBar.detached(), lp(dp(90), dp(8)).apply { rightMargin = dp(10) })
+        addView(coachText.detached(), lp(0, wrap, 1f))
     }
 
     private fun tripCard(withAvgColumn: Boolean) = card().apply {
@@ -1562,9 +2191,11 @@ class MainActivity : Activity(), EngineListener {
                 addView(caption("Momentanverbrauch"), lp(0, wrap, 1f))
                 addView(warnText.detached(), lp(wrap, wrap).apply { leftMargin = dp(12) })
             }, lp(match, dp(28)))
+            addView(shiftView.detached(), lp(match, dp(10)).apply { topMargin = dp(4) })
             addView(bigRow(), lp(match, wrap).apply { topMargin = dp(2) })
             addView(segments.detached(), lp(match, dp(14)).apply { topMargin = dp(6) })
             addView(scaleRow(), lp(match, wrap).apply { topMargin = dp(3) })
+            addView(coachRow(), lp(match, wrap).apply { topMargin = dp(6) })
             addView(graph.detached(), lp(match, 0, 1f).apply { topMargin = dp(8) })
             addView(tipText.detached(), lp(match, dp(26)).apply { topMargin = dp(4) })
         }
@@ -1625,8 +2256,10 @@ class MainActivity : Activity(), EngineListener {
                 addView(status.detached(), lp(0, wrap, 1f))
             })
             addView(warnText.detached(), lp(wrap, wrap).apply { topMargin = dp(8) })
+            addView(shiftView.detached(), lp(match, dp(8)).apply { topMargin = dp(6) })
             addView(bigRow(), lp(match, wrap).apply { topMargin = dp(6) })
             addView(segments.detached(), lp(match, dp(12)).apply { topMargin = dp(6) })
+            addView(coachRow(), lp(match, wrap).apply { topMargin = dp(6) })
             addView(tipText.detached(), lp(match, dp(26)).apply { topMargin = dp(6) })
         }
 

@@ -1,11 +1,6 @@
 package de.boraobd
 
-import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothSocket
 import java.io.IOException
-import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 
 enum class Request { READ_DTC, CLEAR_DTC, LIVE_VALUES, READINESS, ADAPTER_CHECK }
@@ -54,22 +49,18 @@ abstract class DataSource(name: String) : Thread(name) {
     }
 }
 
-/** ELM327 over classic Bluetooth (SPP), e.g. Ricokey / cheap ELM327 clones. */
-class ElmBluetoothSource(
-    private val adapter: BluetoothAdapter,
-    private val address: String,
+/** ELM327 over any link (classic Bluetooth, WLAN or Bluetooth LE). */
+class ElmSource(
+    private val describe: String,
+    private val open: () -> ElmLink,
     private val listener: ObdListener,
     private val log: DiagLog,
-) : DataSource("obd-bt") {
+) : DataSource("obd-elm") {
 
-    companion object {
-        private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
-    }
-
-    private var socket: BluetoothSocket? = null
+    private var socket: ElmLink? = null
 
     override fun run() {
-        log.add("Start, Adapter $address")
+        log.add("Start, Adapter $describe")
         while (running) {
             try {
                 session()
@@ -95,39 +86,9 @@ class ElmBluetoothSource(
     private fun closeSocket() {
         try {
             socket?.close()
-        } catch (_: IOException) {
+        } catch (_: Exception) {
         }
         socket = null
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun connect(device: BluetoothDevice): BluetoothSocket {
-        try {
-            adapter.cancelDiscovery()
-        } catch (_: SecurityException) {
-        }
-        val attempts = listOf<Pair<String, () -> BluetoothSocket>>(
-            "SPP sicher" to { device.createRfcommSocketToServiceRecord(SPP_UUID) },
-            "SPP unsicher" to { device.createInsecureRfcommSocketToServiceRecord(SPP_UUID) },
-            "Kanal 1" to {
-                // Fallback for ELM327 clones without a proper SDP record
-                val m = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-                m.invoke(device, 1) as BluetoothSocket
-            },
-        )
-        var last: Exception? = null
-        for ((name, create) in attempts) {
-            try {
-                val s = create()
-                s.connect()
-                log.add("Bluetooth verbunden ($name)")
-                return s
-            } catch (e: Exception) {
-                log.add("Bluetooth $name fehlgeschlagen: ${e.message}")
-                last = e
-            }
-        }
-        throw IOException("Adapter nicht erreichbar (Zündung an? Gekoppelt?)", last)
     }
 
     private fun command(cmd: String, timeoutMs: Long = 4000): String {
@@ -256,11 +217,9 @@ class ElmBluetoothSource(
         }
     }
 
-    @SuppressLint("MissingPermission")
     private fun session() {
         listener.onStatus("Verbinde mit Adapter …", false)
-        val device = adapter.getRemoteDevice(address)
-        socket = connect(device)
+        socket = open()
 
         listener.onStatus("Adapter verbunden, initialisiere …", false)
         val id = command("ATZ", 5000)

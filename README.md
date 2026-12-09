@@ -72,3 +72,11 @@ Direkter Download der aktuellen Version: https://github.com/ziegemann83/OBD2-Boa
 - Freeze Frame beim Fehlerlesen, Adapter-Check
 
 Kartendaten © OpenStreetMap-Mitwirkende.
+
+## Neu in 0.8.0
+- Leerlauf-Check, Motorgesundheit über Zeit, Fehler-Historie, Ölwechsel nach Belastung, HU-Erinnerung
+- Spar-Trainer, Gegner (beste Fahrt auf der Strecke), Meine Strecken, Verbrauchs-Karte
+- Tank-Assistent, Monatsbudget, Begrüßung, Zusammenfassung beim Abstellen (als Bild teilen, Kosten teilen)
+- Nachtmodus, Schaltblitz, Fahrtenbuch fürs Finanzamt, automatische Sicherung
+- Leistungsmessung (0–100, 80–120, Viertelmeile), Erfolge
+- WLAN- und Bluetooth-LE-Adapter

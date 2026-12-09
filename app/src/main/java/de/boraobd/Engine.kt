@@ -40,6 +40,22 @@ data class LiveState(
     val warning: Advice?,
     /** Engaged gear 1..5, null when clutch pressed / neutral / standing. */
     val gear: Int? = null,
+    /** Consumption now / what you usually use at this speed (1.0 = as usual). */
+    val ecoRatio: Double? = null,
+    /** Litres more (+) or less (−) than your best drive on this route so far. */
+    val ghostDeltaL: Double? = null,
+    /** Shift light: lit LEDs and flash. */
+    val shiftLeds: Int = 0,
+    val shiftFlash: Boolean = false,
+)
+
+/** Shown when a drive ends. */
+data class TripSummary(
+    val record: TripRecord,
+    val comparison: String?,
+    val ghost: String?,
+    val hints: List<String>,
+    val achievements: List<Achievement>,
 )
 
 /** All callbacks arrive on the main thread. */
@@ -52,7 +68,7 @@ interface EngineListener {
     fun onLiveValues(values: List<LiveValue>?, error: String?) {}
     fun onReadiness(r: Readiness?, error: String?) {}
     fun onVehicleUnknown(fingerprint: String) {}
-    fun onAccel(state: AccelTimer.State, resultS: Double?) {}
+    fun onPerf(run: PerfRun) {}
     fun onSettingsChanged() {}
     fun onLambda(progress: Double, result: LambdaTest.Result?, error: String?) {}
     fun onStations(list: List<Station>?, error: String?) {}
@@ -99,7 +115,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     private var lastGraphMs = 0L
     private var samplesSinceSave = 0
     private var source: DataSource? = null
-    private var accel: AccelTimer? = null
+    private var perf: PerfRun? = null
     private var lambda: LambdaTest? = null
     private var lambdaStartMs = 0L
 
@@ -107,6 +123,28 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     val thermostat = ThermostatMonitor()
     val battery = BatteryMonitor()
     private val eco = EcoScore()
+    val idle = IdleMonitor()
+    private var ltftSum = 0.0
+    private var ltftN = 0
+    private var stftSum = 0.0
+    private var stftN = 0
+    private var tripStartPos: Pair<Double, Double>? = null
+    private var tripLastPos: Pair<Double, Double>? = null
+    private var tripOdoStart: Double? = null
+    private var assistDone = false
+    private var greetDone = false
+    private var lastDtcCount = -1
+    private var ghost: GhostCurve? = null
+    private var ghostChecked = false
+    private var ghostBestPer100: Double? = null
+    var dtcHistory = DtcHistory.deserialize(prefs.getString("dtcHistory", null))
+        private set
+    private var ecoBase = EcoBaseline.deserialize(prefs.getString("ecoBase0", null))
+    val metaFile = File(ctx.filesDir, "fahrten_details.csv")
+
+    /** Summary of the last finished drive (for the dialog). */
+    var lastSummary: TripSummary? = null
+        private set
 
     /** Stations of the last price query, cheapest first. */
     var stations: List<Station> = emptyList()
@@ -149,6 +187,18 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     var tiles: List<String> = DEFAULT_TILES
     /** Price alarm in €/l, 0 = off. */
     var alarmPrice = 0.0
+    /** Monthly fuel budget in €, 0 = off. */
+    var budget = 0.0
+    var greet = false
+    /** Tank assistant below this range in km, 0 = off. */
+    var tankAssistKm = 80
+    /** 0 = automatic (sun), 1 = always, 2 = never. */
+    var nightMode = 0
+    var shiftLight = false
+    var shiftRpm = 3000
+    var massKg = 1330
+    var adapterType = AdapterType.CLASSIC
+    var wifiHost = WifiLink.DEFAULT
 
     /** Set by the screen: the floating display is only shown while the app is not visible. */
     var activityVisible = false
@@ -160,7 +210,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     val isDemo get() = source is DemoSource
     val trip: TripTracker get() = if (isDemo) demoTrip else realTrip
     val isRunning get() = source != null
-    val accelState get() = accel?.state
+    val perfRun get() = perf
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -191,6 +241,16 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         record = prefs.getBoolean("record", true)
         tiles = prefs.getString("tiles", null)?.split(',')?.takeIf { it.size == 4 } ?: DEFAULT_TILES
         alarmPrice = prefs.getFloat("alarmPrice", 0f).toDouble()
+        budget = prefs.getFloat("budget", 0f).toDouble()
+        greet = prefs.getBoolean("greet", false)
+        tankAssistKm = prefs.getInt("tankAssist", 80)
+        nightMode = prefs.getInt("nightMode", 0)
+        shiftLight = prefs.getBoolean("shiftLight", false)
+        shiftRpm = prefs.getInt("shiftRpm", 3000)
+        massKg = prefs.getInt("massKg", 1330)
+        adapterType = AdapterType.entries.getOrElse(prefs.getInt("adapterType", 0)) { AdapterType.CLASSIC }
+        wifiHost = prefs.getString("wifiHost", WifiLink.DEFAULT) ?: WifiLink.DEFAULT
+        ecoBase = EcoBaseline.deserialize(prefs.getString("ecoBase$profileIndex", null))
         tank.tankSizeL = prefs.getFloat("tankSize", 55f).toDouble()
         tank.usedL = prefs.getFloat("tankUsed", 0f).toDouble()
         tank.km = prefs.getFloat("tankKm", 0f).toDouble()
@@ -230,6 +290,15 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             .putBoolean("record", record)
             .putString("tiles", tiles.joinToString(","))
             .putFloat("alarmPrice", alarmPrice.toFloat())
+            .putFloat("budget", budget.toFloat())
+            .putBoolean("greet", greet)
+            .putInt("tankAssist", tankAssistKm)
+            .putInt("nightMode", nightMode)
+            .putBoolean("shiftLight", shiftLight)
+            .putInt("shiftRpm", shiftRpm)
+            .putInt("massKg", massKg)
+            .putInt("adapterType", adapterType.ordinal)
+            .putString("wifiHost", wifiHost)
             .putFloat("tankSize", tank.tankSizeL.toFloat())
             .apply()
         notifySettings()
@@ -237,7 +306,9 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     }
 
     fun setProfile(index: Int) {
+        prefs.edit().putString("ecoBase$profileIndex", ecoBase.serialize()).apply()
         profileIndex = index.coerceIn(0, PROFILES.size - 1)
+        ecoBase = EcoBaseline.deserialize(prefs.getString("ecoBase$profileIndex", null))
         realTrip.vehicle = profileIndex
         saveSettings()
     }
@@ -251,6 +322,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             .putString("prices", prices.serialize())
             .putString("pricesHourly", hourly.serialize())
             .putString("odo$profileIndex", odometer().toString())
+            .putString("ecoBase$profileIndex", ecoBase.serialize())
             .apply()
     }
 
@@ -275,7 +347,59 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         prefs.edit().putString("maint$profileIndex", m.serialize()).apply()
     }
 
+    /** Oil change: (effective km, real km, interval) since the last change, null if never set. */
+    fun oilWear(): Triple<Double, Double, Int>? {
+        val since = prefs.getLong("oilDoneMs$profileIndex", 0L).takeIf { it > 0 } ?: return null
+        val item = maintenance().items.firstOrNull { it.id == "oil" } ?: return null
+        val (eff, real) = OilWear.since(store.load(), since, profileIndex)
+        return Triple(eff, real, item.intervalKm)
+    }
+
+    fun markOilChanged() {
+        prefs.edit().putLong("oilDoneMs$profileIndex", System.currentTimeMillis()).apply()
+    }
+
+    fun hu(): Pair<Int, Int>? = Hu.parse(prefs.getString("hu$profileIndex", "") ?: "")
+
+    fun setHu(text: String) {
+        prefs.edit().putString("hu$profileIndex", text.trim()).apply()
+    }
+
+    fun huText(): String = prefs.getString("hu$profileIndex", "") ?: ""
+
+    private var monthCostCache: Pair<Long, Double>? = null
+
+    /** Fuel cost of the current month (cached for a minute). */
+    fun monthCost(): Double {
+        val now = System.currentTimeMillis()
+        monthCostCache?.let { if (now - it.first < 60_000) return it.second }
+        val c = Calendar.getInstance().apply {
+            set(Calendar.DAY_OF_MONTH, 1)
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+        }.timeInMillis
+        val v = store.load().filter { it.startMs >= c }.sumOf { it.cost } + (if (realTrip.active) realTrip.cost else 0.0)
+        monthCostCache = now to v
+        return v
+    }
+
+    private var maintCache: Pair<Long, Advice?>? = null
+
+    /** The maintenance hints read the logbook, so they are evaluated at most every 30 s. */
+    private fun maintenanceAdviceCached(now: Long): Advice? {
+        maintCache?.let { if (now - it.first in 0..30_000) return it.second }
+        val a = maintenanceAdvice()
+        maintCache = now to a
+        return a
+    }
+
     private fun maintenanceAdvice(): Advice? {
+        oilWear()?.let { (eff, real, interval) ->
+            if (eff >= interval) return Advice("Ölwechsel fällig (${eff.toInt()} km Belastung, ${real.toInt()} km gefahren)", Level.WARN)
+        }
+        hu()?.let { (m, y) -> Hu.advice(m, y, System.currentTimeMillis())?.let { return it } }
+        Budget.advice(monthCost(), budget)?.let { return it }
         if (!hasOdometer()) return null
         val (item, rest) = maintenance().due(odometer()).firstOrNull() ?: return null
         return if (rest < 0) {
@@ -338,6 +462,11 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
 
     @SuppressLint("MissingPermission")
     fun startAdapter(): StartResult {
+        if (adapterType == AdapterType.WIFI) {
+            val host = wifiHost
+            startSource(ElmSource("WLAN $host", { WifiLink.open(ctx, host, diag) }, this, diag))
+            return StartResult.OK
+        }
         if (!hasBtPermission()) {
             setStatus("Bluetooth-Berechtigung fehlt – App öffnen", false)
             return StartResult.NO_PERMISSION
@@ -353,18 +482,32 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             setStatus("Bluetooth ist aus – einschalten und neu verbinden", false)
             return StartResult.BLUETOOTH_OFF
         }
-        val address = prefs.getString("address", null)
+        val address = prefs.getString(if (adapterType == AdapterType.BLE) "bleAddress" else "address", null)
         if (address == null) {
             setStatus("Kein Adapter gewählt – „Mehr“ → Adapter", false)
             return StartResult.NO_DEVICE
         }
-        startSource(ElmBluetoothSource(bt, address, this, diag))
+        startSource(
+            if (adapterType == AdapterType.BLE) ElmSource("BLE $address", { BleLink.open(ctx, bt, address, diag) }, this, diag)
+            else ElmSource(address, { ClassicLink.open(bt, address, diag) }, this, diag),
+        )
         return StartResult.OK
     }
 
-    fun setAdapter(address: String) {
-        prefs.edit().putString("address", address).apply()
-        diag.add("Adapter gewählt: $address")
+    fun setAdapter(address: String, type: AdapterType = AdapterType.CLASSIC) {
+        adapterType = type
+        prefs.edit().putString(if (type == AdapterType.BLE) "bleAddress" else "address", address)
+            .putInt("adapterType", type.ordinal).apply()
+        diag.add("Adapter gewählt: ${type.label} $address")
+        stopSource()
+        startAdapter()
+    }
+
+    fun setWifiAdapter(hostPort: String) {
+        adapterType = AdapterType.WIFI
+        wifiHost = hostPort.trim().ifEmpty { WifiLink.DEFAULT }
+        prefs.edit().putString("wifiHost", wifiHost).putInt("adapterType", AdapterType.WIFI.ordinal).apply()
+        diag.add("WLAN-Adapter gewählt: $wifiHost")
         stopSource()
         startAdapter()
     }
@@ -375,7 +518,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         source?.shutdown()
         source = null
         connected = false
-        accel = null
+        perf = null
         lambda = null
         if (isDemo) recorder.stop()
         stopGps()
@@ -398,21 +541,25 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         return true
     }
 
-    // ---------- 0-100 ----------
+    // ---------- Performance runs ----------
 
-    fun startAccel() {
-        accel = AccelTimer()
-        // fast speed polling only once the car stands still (see process)
-        diag.add("0–100-Messung gestartet")
-        listeners.forEach { it.onAccel(AccelTimer.State.WAIT_STOP, null) }
+    fun startPerf(mode: PerfMode) {
+        perf = PerfRun(mode, massKg.toDouble())
+        diag.add("Messung gestartet: ${mode.label}")
+        listeners.forEach { it.onPerf(perf!!) }
     }
 
-    fun cancelAccel() {
-        accel = null
+    fun cancelPerf() {
+        perf = null
         source?.speedOnly = false
     }
 
-    fun bestAccel(): Double? = prefs.getFloat("best0100_$profileIndex", 0f).toDouble().takeIf { it > 0 }
+    fun bestPerf(mode: PerfMode): Double? {
+        val v = prefs.getFloat("best_${mode.name}_$profileIndex", 0f).toDouble().takeIf { it > 0 }
+        return if (mode == PerfMode.ZERO_100) v ?: prefs.getFloat("best0100_$profileIndex", 0f).toDouble().takeIf { it > 0 } else v
+    }
+
+    fun bestPower(): Double? = prefs.getFloat("bestPs_$profileIndex", 0f).toDouble().takeIf { it > 0 }
 
     // ---------- ObdListener (worker thread) ----------
 
@@ -434,7 +581,19 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     }
 
     override fun onDtc(result: DtcResult) {
-        main.post { listeners.forEach { it.onDtc(result) } }
+        main.post {
+            if (result.error == null && !isDemo) {
+                val codes = result.stored + result.pending
+                val fresh = dtcHistory.record(codes, System.currentTimeMillis(), odometer(), result.freeze)
+                prefs.edit().putString("dtcHistory", dtcHistory.serialize()).apply()
+                if (fresh.isNotEmpty()) {
+                    val t = fresh.joinToString(", ") { "$it ${DtcInfo.describe(it)}" }
+                    diag.add("Neue Fehler: $t")
+                    speak("Neuer Fehler gespeichert: ${fresh.joinToString(", ")}")
+                }
+            }
+            listeners.forEach { it.onDtc(result) }
+        }
     }
 
     override fun onLiveValues(values: List<LiveValue>?, error: String?) {
@@ -460,22 +619,25 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         val dt = if (lastSampleMs == 0L) 0.0 else (now - lastSampleMs) / 1000.0
         lastSampleMs = now
 
-        accel?.let { a ->
+        perf?.let { a ->
             val speed = s.speedKmh
             if (speed != null && a.onSpeed(now, speed)) {
-                if (a.state == AccelTimer.State.DONE) {
+                if (a.state == PerfRun.State.DONE) {
                     val r = a.resultS
-                    if (r != null && (bestAccel() == null || r < bestAccel()!!)) {
-                        prefs.edit().putFloat("best0100_$profileIndex", r.toFloat()).apply()
-                    }
-                    diag.add("0–100 gemessen: $r s")
+                    val best = bestPerf(a.mode)
+                    val e = prefs.edit()
+                    if (r != null && !isDemo && (best == null || r < best)) e.putFloat("best_${a.mode.name}_$profileIndex", r.toFloat())
+                    val ps = a.maxPowerPs
+                    if (ps != null && !isDemo && ps > (bestPower() ?: 0.0)) e.putFloat("bestPs_$profileIndex", ps.toFloat())
+                    e.apply()
+                    diag.add("${a.mode.label} gemessen: $r s, ca. ${ps?.toInt()} PS")
                     source?.speedOnly = false
-                    accel = null
+                    perf = null
                 }
                 // Fast speed polling only while ready or measuring, so normal driving
-                // while waiting for a stop keeps the full set of values.
-                if (a.state == AccelTimer.State.READY || a.state == AccelTimer.State.RUNNING) source?.speedOnly = true
-                listeners.forEach { it.onAccel(a.state, a.resultS) }
+                // while waiting keeps the full set of values.
+                source?.speedOnly = a.state == PerfRun.State.READY || a.state == PerfRun.State.RUNNING
+                listeners.forEach { it.onPerf(a) }
             }
         }
 
@@ -487,31 +649,42 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             finished?.let { listeners.forEach { l -> l.onTripFinished(it) } }
         } else {
             finished?.let { tripFinished(it) }
-            if (!wasActive && trip.active) {
-                thermostat.reset()
-                eco.reset()
-            }
+            if (!wasActive && trip.active) tripStarted()
         }
         val running = (s.rpm ?: 0.0) >= 300
         if (!isDemo) {
             thermostat.update(dt, s.coolantC, s.speedKmh, running)
             battery.update(dt, s.rpm, s.voltage)
             eco.update(dt, s.rpm, s.speedKmh, s.coolantC)
+            idle.update(s.rpm, s.speedKmh, s.coolantC)
+            if ((s.coolantC ?: 0.0) >= 80 && s.fuelStatus == 2) {
+                s.ltftPct?.let { ltftSum += it; ltftN++ }
+                s.stftPct?.let { stftSum += it; stftN++ }
+            }
+            checkNewFaults(s)
         }
         lambda?.let { lt -> processLambda(lt, now, s) }
 
         val gear = Gears.detect(s.speedKmh, s.rpm, Gears.table(profileIndex))
+        val pos: Pair<Double, Double>? = if (isDemo) {
+            demoKm += (s.speedKmh ?: 0.0) * dt.coerceAtMost(10.0) / 3600.0
+            val a = demoKm / 5.0 * 2 * Math.PI // 5 km loop
+            Pair(52.4227 + 0.0072 * kotlin.math.sin(a), 10.7865 + 0.0118 * kotlin.math.cos(a))
+        } else {
+            lastFix?.takeIf { android.os.SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos < 5_000_000_000L }
+                ?.let { Pair(it.latitude, it.longitude) }
+        }
+        if (trip.active && pos != null) {
+            if (tripStartPos == null) tripStartPos = pos
+            tripLastPos = pos
+        }
+        if (trip.active && !isDemo && !ghostChecked && tripStartPos != null) {
+            ghostChecked = true
+            loadGhost(tripStartPos!!)
+        }
         if (record && trip.active) {
             if (!recorder.active) {
                 recorder.start(if (isDemo) "fahrt_demo.csv" else Recordings.fileName(trip.startMs))
-            }
-            val pos: Pair<Double, Double>? = if (isDemo) {
-                demoKm += (s.speedKmh ?: 0.0) * dt / 3600.0
-                val a = demoKm / 5.0 * 2 * Math.PI // 5 km loop
-                Pair(52.4227 + 0.0072 * kotlin.math.sin(a), 10.7865 + 0.0118 * kotlin.math.cos(a))
-            } else {
-                lastFix?.takeIf { android.os.SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos < 5_000_000_000L }
-                    ?.let { Pair(it.latitude, it.longitude) }
             }
             recorder.add(
                 RecRow(
@@ -547,6 +720,27 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             graphData.push(graphValue)
             lastGraphMs = now
         }
+        var ecoRatio: Double? = null
+        if (moving && lph != null && !fuelCut) {
+            val per100 = calc.litersPer100km(lph, s.speedKmh)
+            ecoRatio = ecoBase.ratio(s.speedKmh, per100)
+            if (!isDemo) ecoBase.update(s.speedKmh, per100)
+        }
+        val ghostDelta = ghost?.let { g -> if (trip.active) g.litersAt(trip.km)?.let { trip.liters - it } else null }
+        val (leds, flash) = if (shiftLight) ShiftLight.leds(s.rpm, shiftRpm) else (0 to false)
+        if (trip.active && !isDemo) {
+            if (!greetDone && greet && (s.rpm ?: 0.0) >= 300) {
+                greetDone = true
+                greeting()
+            }
+            if (!assistDone && tankAssistKm > 0) {
+                val range = rangeKm()
+                if (range != null && range < tankAssistKm) {
+                    assistDone = true
+                    tankAssistant(range)
+                }
+            }
+        }
 
         val state = LiveState(
             sample = s,
@@ -556,8 +750,12 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             tip = if (fuelCut) Advisor.tip(s, true)
             else Gears.shiftUp(gear, s.rpm, s.mapKpa, s.coolantC, Gears.table(profileIndex).size)
                 ?.let { "Tipp: in den $it. Gang schalten" } ?: Advisor.tip(s, false),
-            warning = Advisor.warning(s) ?: thermostat.advice() ?: batteryAdvice() ?: maintenanceAdvice(),
+            warning = Advisor.warning(s) ?: thermostat.advice() ?: batteryAdvice() ?: maintenanceAdviceCached(now),
             gear = gear,
+            ecoRatio = ecoRatio,
+            ghostDeltaL = ghostDelta,
+            shiftLeds = leds,
+            shiftFlash = flash,
         )
         state.warning?.let { if (it.level != Level.INFO) speak(it.text) }
         lastLive = state
@@ -570,20 +768,287 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         }
     }
 
+    private fun tripStarted() {
+        thermostat.reset()
+        eco.reset()
+        idle.reset()
+        ltftSum = 0.0; ltftN = 0; stftSum = 0.0; stftN = 0
+        tripStartPos = null
+        tripLastPos = null
+        tripOdoStart = if (hasOdometer()) odometer() else null
+        assistDone = false
+        greetDone = false
+        ghost = null
+        ghostChecked = false
+        ghostBestPer100 = null
+    }
+
     private fun tripFinished(raw: TripRecord) {
         val r = raw.copy(
             maxCoolant = thermostat.maxCoolant?.toInt() ?: -1,
             eco = eco.score() ?: -1,
         )
+        val before = store.load()
         saveChecks()
         lastEcoHints = eco.hints()
+        // Engine health of this drive
+        val health = HealthEntry(
+            r.startMs, odometer(),
+            if (ltftN >= 30) ltftSum / ltftN else null,
+            if (stftN >= 30) stftSum / stftN else null,
+            thermostat.warmupS?.let { it / 60.0 },
+            battery.chargeV, battery.restV,
+            idle.result()?.first, idle.result()?.second,
+        )
+        if (listOf(health.ltft, health.warmupMin, health.chargeV, health.restV, health.idleRpm).any { it != null }) {
+            healthFile().appendText(health.toCsv() + "\n")
+        }
+        idle.verdict()?.let { prefs.edit().putString("checkIdle$profileIndex", it).apply() }
+        // Details for the logbook
+        val meta = TripMeta(
+            r.startMs,
+            odoStart = tripOdoStart, odoEnd = if (hasOdometer()) odometer() else null,
+            sLat = tripStartPos?.first, sLng = tripStartPos?.second,
+            eLat = tripLastPos?.first, eLng = tripLastPos?.second,
+        )
+        saveMeta(meta)
+        geocode(meta)
+        // Comparison and ghost
+        val allKm = before.sumOf { it.km }
+        val usual = if (allKm >= 30) before.sumOf { it.liters } / allKm * 100 else null
+        val comparison = Coach.compare(r.avgPer100, usual)
+        val ghostText = ghost?.let { g ->
+            val d = g.litersAt(r.km)?.let { r.liters - it }
+            if (d == null || r.km < g.totalKm * 0.8) null
+            else if (d < 0) String.format(Locale.GERMANY, "Neuer Bestwert auf dieser Strecke: %.2f l weniger als bisher", -d)
+            else String.format(Locale.GERMANY, "%.2f l mehr als deine beste Fahrt auf dieser Strecke", d)
+        }
         thermostat.reset()
         eco.reset()
+        idle.reset()
+        ghost = null
         recorder.stop()
         store.append(r)
         saveState()
         diag.add("Fahrt gespeichert: ${r.toCsv()}")
+        val newAch = newAchievements(before + r)
+        lastSummary = TripSummary(r, comparison, ghostText, lastEcoHints, newAch)
+        autoBackup()
+        if (!activityVisible && r.km >= 0.5) notifyTripEnd(lastSummary!!)
         listeners.forEach { it.onTripFinished(r) }
+    }
+
+    // ---------- Engine health, faults, logbook details ----------
+
+    fun healthFile(profile: Int = profileIndex) = File(ctx.filesDir, "gesundheit_$profile.csv")
+
+    fun health(profile: Int = profileIndex): List<HealthEntry> =
+        healthFile(profile).takeIf { it.exists() }?.readLines()?.mapNotNull { HealthEntry.fromCsv(it) }.orEmpty()
+
+    fun idleVerdict(): String? = idle.verdict() ?: prefs.getString("checkIdle$profileIndex", null)
+
+    private fun checkNewFaults(s: EngineSample) {
+        val n = s.dtcCount ?: return
+        if (lastDtcCount >= 0 && n > lastDtcCount) {
+            diag.add("Neuer Fehler gemeldet ($lastDtcCount → $n), lese Fehlerspeicher")
+            request(Request.READ_DTC)
+        }
+        lastDtcCount = n
+    }
+
+    fun clearDtcHistory() {
+        dtcHistory = DtcHistory()
+        prefs.edit().remove("dtcHistory").apply()
+    }
+
+    fun metas(): Map<Long, TripMeta> =
+        metaFile.takeIf { it.exists() }?.readLines()?.mapNotNull { TripMeta.fromCsv(it) }?.associateBy { it.startMs }.orEmpty()
+
+    @Synchronized
+    fun saveMeta(m: TripMeta) {
+        val all = LinkedHashMap(metas())
+        val old = all[m.startMs]
+        all[m.startMs] = if (old == null) m else m.copy(
+            category = if (m.category != 0 || m.purpose.isNotEmpty()) m.category else old.category,
+            purpose = m.purpose.ifEmpty { old.purpose },
+            startAddr = m.startAddr.ifEmpty { old.startAddr },
+            endAddr = m.endAddr.ifEmpty { old.endAddr },
+            odoStart = m.odoStart ?: old.odoStart, odoEnd = m.odoEnd ?: old.odoEnd,
+            sLat = m.sLat ?: old.sLat, sLng = m.sLng ?: old.sLng, eLat = m.eLat ?: old.eLat, eLng = m.eLng ?: old.eLng,
+        )
+        metaFile.writeText(all.values.joinToString("") { it.toCsv() + "\n" })
+    }
+
+    /** Sets category and purpose of a drive (replaces, unlike [saveMeta]). */
+    fun setTripPurpose(startMs: Long, category: Int, purpose: String) {
+        val m = metas()[startMs] ?: TripMeta(startMs)
+        val all = LinkedHashMap(metas())
+        all[startMs] = m.copy(category = category, purpose = purpose)
+        metaFile.writeText(all.values.joinToString("") { it.toCsv() + "\n" })
+    }
+
+    /** Looks up the addresses of start and end in the background. */
+    private fun geocode(m: TripMeta) {
+        if (m.sLat == null || m.eLat == null || !android.location.Geocoder.isPresent()) return
+        Thread {
+            try {
+                val g = android.location.Geocoder(ctx, Locale.GERMANY)
+                fun addr(lat: Double, lng: Double): String {
+                    @Suppress("DEPRECATION")
+                    val a = g.getFromLocation(lat, lng, 1)?.firstOrNull() ?: return ""
+                    val street = listOfNotNull(a.thoroughfare, a.subThoroughfare).joinToString(" ")
+                    return listOf(street, a.locality ?: "").filter { it.isNotBlank() }.joinToString(", ")
+                }
+                val sa = addr(m.sLat, m.sLng!!)
+                val ea = addr(m.eLat, m.eLng!!)
+                main.post { saveMeta(TripMeta(m.startMs, startAddr = sa, endAddr = ea)) }
+            } catch (e: Exception) {
+                diag.add("Adresse nicht ermittelt: ${e.message}")
+            }
+        }.start()
+    }
+
+    fun routes(): List<RouteStats> = Routes.group(store.load(), metas())
+
+    /** Loads your best drive on the route that usually starts here. */
+    private fun loadGhost(start: Pair<Double, Double>) {
+        val route = Routes.fromStart(routes(), start.first, start.second) ?: return
+        val best = route.bestConsumption?.first ?: return
+        val file = File(recorder.dir, Recordings.fileName(best.startMs))
+        if (!file.exists()) return
+        Thread {
+            val g = GhostCurve(Recorder.read(file))
+            if (g.totalKm < 1) return@Thread
+            main.post {
+                if (trip.active) {
+                    ghost = g
+                    ghostBestPer100 = best.avgPer100
+                    diag.add("Gegner geladen: ${route.name}, ${String.format(Locale.US, "%.1f", g.totalKm)} km")
+                }
+            }
+        }.start()
+    }
+
+    val hasGhost get() = ghost != null
+
+    // ---------- Achievements ----------
+
+    fun achievements(): Set<String> = prefs.getStringSet("achievements", emptySet()) ?: emptySet()
+
+    private fun newAchievements(records: List<TripRecord>): List<Achievement> {
+        val now = Achievements.unlocked(
+            AchievementInput(records, bestPerf(PerfMode.ZERO_100), dtcHistory.lastSeenMs(), System.currentTimeMillis()),
+        )
+        val had = achievements()
+        val fresh = now - had
+        if (fresh.isEmpty()) return emptyList()
+        prefs.edit().putStringSet("achievements", had + fresh).apply()
+        return Achievements.ALL.filter { it.id in fresh }
+    }
+
+    // ---------- Greeting, tank assistant, trip end ----------
+
+    private fun greeting() {
+        val parts = ArrayList<String>()
+        val v = battery.restV ?: lastLive?.sample?.voltage
+        v?.let { parts += String.format(Locale.GERMANY, "Batterie %.1f Volt", it) }
+        rangeKm()?.let { parts += "Reichweite ${(it / 10).toInt() * 10} Kilometer" }
+        parts += String.format(Locale.GERMANY, "Super %.2f Euro", currentPrice())
+        if (lastLive?.sample?.milOn == true) parts += "Motorkontrollleuchte ist an"
+        speak("Gute Fahrt. " + parts.joinToString(", "), force = true)
+    }
+
+    private fun tankAssistant(range: Double) {
+        val best = stations.firstOrNull { it.isOpen && it.price != null }
+        val text = if (best != null) {
+            String.format(
+                Locale.GERMANY, "Noch etwa %d Kilometer. Günstig tanken: %s für %.2f Euro, %.1f Kilometer entfernt",
+                range.toInt(), best.brand.ifBlank { best.name }, best.price, best.distKm,
+            )
+        } else {
+            "Noch etwa ${range.toInt()} Kilometer Reichweite – bald tanken"
+        }
+        speak(text, force = true)
+        notify(
+            5, "tank", "Tank-Assistent", "Reichweite niedrig", text.replace("Kilometer", "km").replace(" Euro", " €"),
+            best?.let { navigationIntent(it) },
+        )
+    }
+
+    private fun notifyTripEnd(t: TripSummary) {
+        val r = t.record
+        val text = String.format(
+            Locale.GERMANY, "%.1f km · %s · %.2f €%s",
+            r.km, r.avgPer100?.let { String.format(Locale.GERMANY, "%.1f l/100 km", it) } ?: "–", r.cost,
+            if (r.eco >= 0) " · Eco ${r.eco}" else "",
+        )
+        val open = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)?.putExtra("showSummary", true)
+        notify(6, "trip", "Fahrt beendet", "Fahrt beendet", text + (t.comparison?.let { "\n$it" } ?: ""), open)
+    }
+
+    private fun notify(id: Int, channel: String, channelName: String, title: String, text: String, intent: Intent?) {
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(NotificationChannel(channel, channelName, NotificationManager.IMPORTANCE_DEFAULT))
+        }
+        @Suppress("DEPRECATION")
+        val b = if (Build.VERSION.SDK_INT >= 26) android.app.Notification.Builder(ctx, channel) else android.app.Notification.Builder(ctx)
+        b.setSmallIcon(R.drawable.ic_fuel).setContentTitle(title).setContentText(text)
+            .setStyle(android.app.Notification.BigTextStyle().bigText(text)).setAutoCancel(true)
+        intent?.let {
+            b.setContentIntent(PendingIntent.getActivity(ctx, id, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+        }
+        try {
+            nm.notify(id, b.build())
+        } catch (e: SecurityException) {
+            diag.add("Benachrichtigung nicht erlaubt")
+        }
+    }
+
+    // ---------- Night mode ----------
+
+    fun isNight(): Boolean = when (nightMode) {
+        1 -> true
+        2 -> false
+        else -> {
+            val now = System.currentTimeMillis()
+            val fix = lastFix
+            if (fix != null) Sun.isNight(fix.latitude, fix.longitude, now)
+            else if (prefs.contains("lat")) Sun.isNight(prefs.getFloat("lat", 0f).toDouble(), prefs.getFloat("lng", 0f).toDouble(), now)
+            else Calendar.getInstance().get(Calendar.HOUR_OF_DAY).let { it >= 20 || it < 6 }
+        }
+    }
+
+    // ---------- Automatic backup ----------
+
+    fun backupFolder(): Uri? = prefs.getString("backupTree", null)?.let { Uri.parse(it) }
+
+    fun setBackupFolder(uri: Uri?) {
+        prefs.edit().apply { if (uri == null) remove("backupTree") else putString("backupTree", uri.toString()) }.apply()
+        if (uri != null) autoBackup(force = true)
+    }
+
+    /** Writes a backup into the chosen folder, at most once a day. Returns an error text. */
+    fun autoBackup(force: Boolean = false): String? {
+        val tree = backupFolder() ?: return null
+        val today = PriceHistory.epochDay(System.currentTimeMillis())
+        if (!force && prefs.getLong("backupDay", -1) == today) return null
+        return try {
+            val cr = ctx.contentResolver
+            val parent = android.provider.DocumentsContract.buildDocumentUriUsingTree(
+                tree, android.provider.DocumentsContract.getTreeDocumentId(tree),
+            )
+            val name = "obd2-board-sicherung-" + java.text.SimpleDateFormat("yyyy-MM-dd", Locale.GERMANY).format(java.util.Date()) + ".json"
+            val doc = android.provider.DocumentsContract.createDocument(cr, parent, "application/json", name)
+                ?: throw IllegalStateException("Datei nicht angelegt")
+            cr.openOutputStream(doc)?.use { it.write(exportBackup().toByteArray()) } ?: throw IllegalStateException("nicht beschreibbar")
+            prefs.edit().putLong("backupDay", today).putLong("backupLastMs", System.currentTimeMillis()).apply()
+            diag.add("Automatische Sicherung: $name")
+            null
+        } catch (e: Exception) {
+            diag.add("Automatische Sicherung fehlgeschlagen: ${e.message}")
+            e.message ?: e.javaClass.simpleName
+        }
     }
 
     fun rangeKm(): Double? = tank.rangeKm(TripStats.summarize(store.load()).avgPer100 ?: 7.0)
@@ -676,8 +1141,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     // ---------- Voice ----------
 
     /** Speaks warnings, each text at most every 10 minutes. */
-    private fun speak(text: String) {
-        if (!voice) return
+    private fun speak(text: String, force: Boolean = false) {
+        if (!voice && !force) return
         val now = System.currentTimeMillis()
         if (now - (spokenAt[text] ?: 0L) < 10 * 60_000L) return
         spokenAt[text] = now

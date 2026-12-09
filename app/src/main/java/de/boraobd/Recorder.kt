@@ -5,7 +5,7 @@ import java.io.File
 import java.io.FileWriter
 
 /** Writes one CSV file per drive (about one row per second) into [dir]; keeps the newest [keep] files. */
-class Recorder(private val dir: File, private val keep: Int = 100, private val intervalMs: Long = 1000) {
+class Recorder(val dir: File, private val keep: Int = 100, private val intervalMs: Long = 1000) {
     private var writer: BufferedWriter? = null
     var file: File? = null
         private set

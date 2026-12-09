@@ -8,7 +8,7 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 
-enum class Request { READ_DTC, CLEAR_DTC, LIVE_VALUES, READINESS }
+enum class Request { READ_DTC, CLEAR_DTC, LIVE_VALUES, READINESS, ADAPTER_CHECK }
 
 data class DtcResult(
     val stored: List<String> = emptyList(),
@@ -16,6 +16,8 @@ data class DtcResult(
     val milOn: Boolean? = null,
     val cleared: Boolean = false,
     val error: String? = null,
+    /** Engine values at the moment the (first) fault was stored. */
+    val freeze: FreezeFrame? = null,
 )
 
 interface ObdListener {
@@ -25,6 +27,7 @@ interface ObdListener {
     fun onLiveValues(values: List<LiveValue>?, error: String?)
     fun onReadiness(result: Readiness?, error: String?)
     fun onVehicle(fingerprint: String)
+    fun onAdapterCheck(result: AdapterCheck.Result)
 }
 
 /** Data source: real adapter or demo. Runs in its own thread. */
@@ -170,7 +173,40 @@ class ElmBluetoothSource(
         val mil = if (Pid.MONITOR_STATUS in supported) {
             Elm.parsePidReply(command("0101"), Pid.MONITOR_STATUS)?.let { Elm.parseMil(it)?.first }
         } else null
-        return DtcResult(stored, pending, mil, cleared)
+        val freeze = if (stored.isNotEmpty()) {
+            try {
+                readFreezeFrame(supported)
+            } catch (e: IOException) {
+                log.add("Freeze Frame nicht lesbar: ${e.message}")
+                null
+            }
+        } else null
+        return DtcResult(stored, pending, mil, cleared, freeze = freeze)
+    }
+
+    /** Mode 02, frame 0: the values stored together with the fault. */
+    private fun readFreezeFrame(supported: Set<Int>): FreezeFrame? {
+        val dtc = FreezeFrames.dtc(FreezeFrames.parse(command("020200", 6000), 0x02)) ?: return null
+        val values = ArrayList<LiveValue>()
+        for (pid in FreezeFrames.PIDS.filter { it in supported }) {
+            val data = FreezeFrames.parse(command("02" + Pid.hex(pid) + "00"), pid) ?: continue
+            values.add(LiveValue(pid, PidCatalog.name(pid), PidCatalog.format(pid, data)))
+        }
+        return FreezeFrame(dtc, values)
+    }
+
+    /** Which ELM327 commands the adapter really knows, and how fast it answers. */
+    private fun adapterCheck(): AdapterCheck.Result {
+        val ati = try { command("ATI") } catch (e: IOException) { "" }
+        val answers = LinkedHashMap<String, String>()
+        for (c in AdapterCheck.COMMANDS.keys) {
+            answers[c] = try { command(c, 3000) } catch (e: IOException) { "?" }
+        }
+        val t0 = System.nanoTime()
+        var ok = 0
+        repeat(10) { if (Elm.parsePidReply(command("010C"), Pid.RPM) != null) ok++ }
+        val s = (System.nanoTime() - t0) / 1e9
+        return AdapterCheck.evaluate(ati, answers, if (ok > 0) ok / s else null)
     }
 
     /** Supported PIDs 01-60 (follows the 0120 / 0140 chain). */
@@ -215,6 +251,7 @@ class ElmBluetoothSource(
                     if (r2 == null) listener.onReadiness(null, "Steuergerät liefert keine Prüfbereitschaft")
                     else listener.onReadiness(r2, null)
                 }
+                Request.ADAPTER_CHECK -> listener.onAdapterCheck(adapterCheck())
             }
         }
     }
@@ -338,7 +375,29 @@ class DemoSource(private val listener: ObdListener, private val log: DiagLog) : 
         while (running) {
             while (true) {
                 when (requests.poll() ?: break) {
-                    Request.READ_DTC -> listener.onDtc(DtcResult(demoCodes, emptyList(), demoCodes.isNotEmpty()))
+                    Request.READ_DTC -> listener.onDtc(
+                        DtcResult(
+                            demoCodes, emptyList(), demoCodes.isNotEmpty(),
+                            freeze = if (demoCodes.isEmpty()) null else FreezeFrame(
+                                demoCodes.first(),
+                                listOf(
+                                    LiveValue(0x05, PidCatalog.name(0x05), "86 °C"),
+                                    LiveValue(0x0C, PidCatalog.name(0x0C), "2350 U/min"),
+                                    LiveValue(0x0D, PidCatalog.name(0x0D), "74 km/h"),
+                                    LiveValue(0x0B, PidCatalog.name(0x0B), "38 kPa"),
+                                    LiveValue(0x07, PidCatalog.name(0x07), "18,0 %"),
+                                ),
+                            ),
+                        ),
+                    )
+                    Request.ADAPTER_CHECK -> listener.onAdapterCheck(
+                        AdapterCheck.evaluate(
+                            "ELM327 v1.5 (Demo)",
+                            mapOf("AT@1" to "OBDII to RS232 Interpreter", "ATDPN" to "A5", "ATRV" to "12.4V",
+                                "ATPPS" to "00:FF F ...", "ATKW" to "1:8F 2:6B", "ATIGN" to "?", "ATRD" to "?"),
+                            3.4,
+                        ),
+                    )
                     Request.CLEAR_DTC -> {
                         demoCodes = emptyList()
                         listener.onDtc(DtcResult(cleared = true, milOn = false))

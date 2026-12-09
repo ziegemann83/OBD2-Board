@@ -42,6 +42,26 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** What a dashboard tile can show (chosen by long-pressing a tile). */
+enum class TileKind(val label: String, val unit: String) {
+    SPEED("Geschwindigkeit", "km/h"),
+    RPM("Drehzahl", "U/min"),
+    GEAR("Gang", ""),
+    COOLANT("Kühlwasser", "°C"),
+    VOLTAGE("Batterie", "V"),
+    IAT("Ansaugluft", "°C"),
+    MAP("Saugrohrdruck", "kPa"),
+    THROTTLE("Drosselklappe", "%"),
+    TRIM("Gemischkorrektur", "%"),
+    LPH("Verbrauch", "l/h"),
+    TRIP_TIME("Fahrzeit", "min"),
+    ;
+
+    companion object {
+        fun of(name: String) = values().firstOrNull { it.name == name } ?: SPEED
+    }
+}
+
 /** Screen only: shows what [Engine] measures and passes input on to it. */
 class MainActivity : Activity(), EngineListener {
 
@@ -66,6 +86,7 @@ class MainActivity : Activity(), EngineListener {
     private var accelDialog: AlertDialog? = null
     private var lambdaDialog: AlertDialog? = null
     private var stationsDialog: AlertDialog? = null
+    private var adapterDialog: AlertDialog? = null
     private var vehicleDialogShown = false
 
     // Views are created once and re-parented when switching between wide and compact layout.
@@ -87,10 +108,10 @@ class MainActivity : Activity(), EngineListener {
     private lateinit var rangeText: TextView
     private lateinit var rangeSub: TextView
     private lateinit var fuelBar: FillBar
-    private lateinit var speedText: TextView
-    private lateinit var rpmText: TextView
-    private lateinit var coolantText: TextView
-    private lateinit var voltText: TextView
+    // Four configurable tiles: value, caption and unit per slot
+    private val slotValue = arrayOfNulls<TextView>(4)
+    private val slotCaption = arrayOfNulls<TextView>(4)
+    private val slotUnit = arrayOfNulls<TextView>(4)
     private var demoButton: View? = null
 
     // ---------- Lifecycle ----------
@@ -152,6 +173,7 @@ class MainActivity : Activity(), EngineListener {
             list.add(Manifest.permission.BLUETOOTH_CONNECT)
         }
         if (!granted(Manifest.permission.ACCESS_COARSE_LOCATION)) list.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (!granted(Manifest.permission.ACCESS_FINE_LOCATION)) list.add(Manifest.permission.ACCESS_FINE_LOCATION)
         if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
             list.add(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -162,6 +184,7 @@ class MainActivity : Activity(), EngineListener {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQ_PERMS) return
         connect()
+        engine.ensureGps()
         engine.refreshPrice()
     }
 
@@ -231,6 +254,10 @@ class MainActivity : Activity(), EngineListener {
                 else -> "Messe … ${(progress * 100).toInt()} %\nDrehzahl um 2500 U/min halten."
             },
         )
+    }
+
+    override fun onAdapterCheck(result: AdapterCheck.Result) {
+        adapterDialog?.setMessage(result.lines.joinToString("\n"))
     }
 
     override fun onStations(list: List<Station>?, error: String?) {
@@ -308,28 +335,11 @@ class MainActivity : Activity(), EngineListener {
 
     private fun render(st: LiveState) {
         val s = st.sample
-        speedText.text = s.speedKmh?.let { "${it.toInt()}" } ?: "–"
-        rpmText.text = s.rpm?.let { "${it.toInt()}" } ?: "–"
-        val coolant = s.coolantC
-        coolantText.text = coolant?.let { "${it.toInt()}" } ?: "–"
-        coolantText.setTextColor(
-            when {
-                coolant == null -> Theme.MUTED
-                coolant >= 105 -> Theme.RED
-                coolant < 70 -> Theme.AMBER
-                else -> Theme.TEXT
-            },
-        )
-        val volt = s.voltage
-        val rpm = s.rpm
-        voltText.text = volt?.let { fmt(it) } ?: "–"
-        voltText.setTextColor(
-            when {
-                volt == null -> Theme.MUTED
-                rpm != null && rpm > 500 && volt < 13.0 -> Theme.RED
-                else -> Theme.TEXT
-            },
-        )
+        for (i in 0 until 4) {
+            val (txt, color) = tileValue(TileKind.of(engine.tiles[i]), st)
+            slotValue[i]?.text = txt
+            slotValue[i]?.setTextColor(color)
+        }
         showWarning(st.warning)
         tipText.text = st.tip ?: ""
         tipText.visibility = if (st.tip == null) View.INVISIBLE else View.VISIBLE
@@ -471,6 +481,9 @@ class MainActivity : Activity(), EngineListener {
             "Diagnose-Protokoll",
             "Datensicherung",
             "OBD-Adapter wählen",
+            "Aufzeichnungen (Diagramme und Karte)",
+            "Adapter-Check (Klon? Wie schnell?)",
+            "Kacheln anpassen",
             "Nach Updates suchen (installiert: ${Updater.localVersion(this)})",
         )
         AlertDialog.Builder(this)
@@ -487,7 +500,10 @@ class MainActivity : Activity(), EngineListener {
                     7 -> showDiag()
                     8 -> showBackup()
                     9 -> pickDevice()
-                    10 -> checkUpdate(manual = true)
+                    10 -> showRecordings()
+                    11 -> showAdapterCheck()
+                    12 -> toast("Eine Kachel (z. B. Geschwindigkeit) lange drücken und auswählen, was sie zeigen soll.")
+                    13 -> checkUpdate(manual = true)
                 }
             }
             .setNegativeButton("Schließen", null)
@@ -562,6 +578,46 @@ class MainActivity : Activity(), EngineListener {
             .setNegativeButton("Später", null)
             .setOnDismissListener { vehicleDialogShown = false }
             .show()
+    }
+
+    // ---------- Recordings and adapter check ----------
+
+    private fun showRecordings() {
+        engine.recorder.flush()
+        val files = engine.recorder.list()
+        if (files.isEmpty()) {
+            toast(
+                if (engine.record) "Noch keine Aufzeichnung – jede Fahrt wird automatisch aufgezeichnet."
+                else "Aufzeichnung ist in den Einstellungen ausgeschaltet.",
+            )
+            return
+        }
+        val inName = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.GERMANY)
+        val outName = SimpleDateFormat("EE dd.MM.yyyy  HH:mm", Locale.GERMANY)
+        val items = files.map { f ->
+            val n = f.name.removePrefix("fahrt_").removeSuffix(".csv")
+            val label = if (n == "demo") "Demo-Fahrt" else try {
+                outName.format(inName.parse(n)!!)
+            } catch (e: Exception) {
+                n
+            }
+            "$label   (${f.length() / 1024} KB)"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Aufzeichnungen")
+            .setItems(items) { _, i ->
+                startActivity(Intent(this, RecordingActivity::class.java).putExtra(RecordingActivity.EXTRA_FILE, files[i].absolutePath))
+            }
+            .setNegativeButton("Schließen", null)
+            .show()
+    }
+
+    private fun showAdapterCheck() {
+        if (!needConnection()) return
+        adapterDialog = requestDialog("Adapter-Check", Request.ADAPTER_CHECK, "Neu prüfen").also {
+            it.setMessage("Prüfe Adapter … (ca. 10 Sekunden)")
+            it.setOnDismissListener { adapterDialog = null }
+        }
     }
 
     // ---------- Vehicle check ----------
@@ -984,6 +1040,11 @@ class MainActivity : Activity(), EngineListener {
                 sb.append("\nSporadisch / noch nicht bestätigt:\n")
                 r.pending.forEach { sb.append("• $it – ${DtcInfo.describe(it)}\n") }
             }
+            r.freeze?.let { f ->
+                sb.append("\nFreeze Frame – so lief der Motor, als ${f.dtc ?: "der Fehler"} gespeichert wurde:\n")
+                if (f.values.isEmpty()) sb.append("(keine Werte gespeichert)\n")
+                f.values.forEach { sb.append("  ${it.name}: ${it.value}\n") }
+            }
         }
         d.setMessage(sb.toString().trimEnd())
     }
@@ -1106,6 +1167,7 @@ class MainActivity : Activity(), EngineListener {
         val openOnBoot = check("Dabei auch die App öffnen (braucht „Über anderen Apps einblenden“)", engine.openOnBoot)
         val overlay = check("Schwebende Verbrauchsanzeige über CarPlay", engine.overlay)
         val voice = check("Sprachansagen für Warnungen", engine.voice)
+        val record = check("Fahrten aufzeichnen (Diagramme, Karte per GPS)", engine.record)
         val autoUpdate = check("Täglich nach App-Updates suchen", engine.prefs.getBoolean("autoUpdate", true))
 
         label("Spritpreis")
@@ -1137,6 +1199,7 @@ class MainActivity : Activity(), EngineListener {
                 engine.overlay = overlay.isChecked
                 val voiceNew = voice.isChecked && !engine.voice
                 engine.voice = voice.isChecked
+                engine.record = record.isChecked
                 engine.prefs.edit().putBoolean("autoUpdate", autoUpdate.isChecked).apply()
                 engine.alarmPrice = num(alarm)?.takeIf { it in 0.5..5.0 } ?: 0.0
                 num(price)?.takeIf { it in 0.5..5.0 }?.let { engine.manualPrice = it }
@@ -1299,10 +1362,12 @@ class MainActivity : Activity(), EngineListener {
         rangeText = text(24f, num = true).apply { text = "–" }
         rangeSub = text(14f, Theme.MUTED)
         fuelBar = FillBar(this)
-        speedText = text(26f, num = true).apply { text = "–" }
-        rpmText = text(26f, num = true).apply { text = "–" }
-        coolantText = text(26f, num = true).apply { text = "–" }
-        voltText = text(26f, num = true).apply { text = "–" }
+        for (i in 0 until 4) {
+            slotValue[i] = text(26f, num = true).apply { text = "–" }
+            slotCaption[i] = caption("", 11f)
+            slotUnit[i] = text(14f, Theme.MUTED).apply { setPadding(0, 0, 0, dp(2)) }
+        }
+        applyTileLabels()
     }
 
     /** Wide layout for full screen, compact layout for split screen next to CarPlay. */
@@ -1328,9 +1393,83 @@ class MainActivity : Activity(), EngineListener {
         })
     }
 
-    private fun tile(label: String, value: TextView, unit: String) = card(padH = 14, padV = 8, radius = 14).apply {
-        addView(caption(label, 11f))
-        addView(valueWithUnit(value, unit), lp(wrap, wrap).apply { topMargin = dp(4) })
+    private fun tile(slot: Int) = card(padH = 14, padV = 8, radius = 14).apply {
+        addView(slotCaption[slot]!!.detached())
+        addView(LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            addView(slotValue[slot]!!.detached())
+            addView(slotUnit[slot]!!.detached())
+        }, lp(wrap, wrap).apply { topMargin = dp(4) })
+        isLongClickable = true
+        setOnLongClickListener {
+            chooseTile(slot)
+            true
+        }
+    }
+
+    private fun applyTileLabels() {
+        for (i in 0 until 4) {
+            val k = TileKind.of(engine.tiles[i])
+            slotCaption[i]?.text = k.label.uppercase(Locale.GERMANY)
+            slotUnit[i]?.text = if (k.unit.isEmpty()) "" else " ${k.unit}"
+        }
+    }
+
+    private fun chooseTile(slot: Int) {
+        val kinds = TileKind.values()
+        AlertDialog.Builder(this)
+            .setTitle("Kachel ${slot + 1} zeigt …")
+            .setSingleChoiceItems(kinds.map { it.label }.toTypedArray(), kinds.indexOf(TileKind.of(engine.tiles[slot]))) { d, i ->
+                engine.tiles = engine.tiles.toMutableList().also { it[slot] = kinds[i].name }
+                engine.saveSettings()
+                applyTileLabels()
+                engine.lastLive?.let { render(it) }
+                d.dismiss()
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    /** Text and colour of a tile value. */
+    private fun tileValue(k: TileKind, st: LiveState): Pair<String, Int> {
+        val s = st.sample
+        fun num(v: Double?, digits: Int = 0) = v?.let { if (digits == 0) "${it.toInt()}" else fmt(it, digits) } ?: "–"
+        return when (k) {
+            TileKind.SPEED -> num(s.speedKmh) to Theme.TEXT
+            TileKind.RPM -> num(s.rpm) to Theme.TEXT
+            TileKind.GEAR -> (st.gear?.toString() ?: if ((s.speedKmh ?: 0.0) < 5) "–" else "N") to Theme.TEXT
+            TileKind.COOLANT -> {
+                val c = s.coolantC
+                num(c) to when {
+                    c == null -> Theme.MUTED
+                    c >= 105 -> Theme.RED
+                    c < 70 -> Theme.AMBER
+                    else -> Theme.TEXT
+                }
+            }
+            TileKind.VOLTAGE -> {
+                val v = s.voltage
+                num(v, 1) to when {
+                    v == null -> Theme.MUTED
+                    (s.rpm ?: 0.0) > 500 && v < 13.0 -> Theme.RED
+                    else -> Theme.TEXT
+                }
+            }
+            TileKind.IAT -> num(s.iatC) to Theme.TEXT
+            TileKind.MAP -> num(s.mapKpa) to Theme.TEXT
+            TileKind.THROTTLE -> num(s.throttlePct) to Theme.TEXT
+            TileKind.TRIM -> {
+                val t = if (s.stftPct == null && s.ltftPct == null) null else (s.stftPct ?: 0.0) + (s.ltftPct ?: 0.0)
+                (t?.let { (if (it > 0) "+" else "") + fmt(it) } ?: "–") to
+                    if (t != null && kotlin.math.abs(t) > 12) Theme.AMBER else Theme.TEXT
+            }
+            TileKind.LPH -> num(engine.calc.litersPerHour(s), 1) to Theme.TEXT
+            TileKind.TRIP_TIME -> {
+                val t = engine.trip
+                (if (t.active) "${(System.currentTimeMillis() - t.startMs) / 60000}" else "–") to Theme.TEXT
+            }
+        }
     }
 
     private fun stat(value: TextView, label: String) = LinearLayout(this).apply {
@@ -1437,9 +1576,9 @@ class MainActivity : Activity(), EngineListener {
                 addView(a, lp(0, wrap, 1f))
                 addView(b, lp(0, wrap, 1f).apply { leftMargin = dp(10) })
             }
-            addView(row(tile("Geschwindigkeit", speedText, "km/h"), tile("Drehzahl", rpmText, "U/min")))
+            addView(row(tile(0), tile(1)))
             addView(
-                row(tile("Kühlwasser", coolantText, "°C"), tile("Batterie", voltText, "V")),
+                row(tile(2), tile(3)),
                 lp(match, wrap).apply { topMargin = dp(10) },
             )
         }
@@ -1493,8 +1632,8 @@ class MainActivity : Activity(), EngineListener {
 
         val tiles = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(tile("Kühlwasser", coolantText, "°C"), lp(0, wrap, 1f))
-            addView(tile("Batterie", voltText, "V"), lp(0, wrap, 1f).apply { leftMargin = dp(8) })
+            addView(tile(2), lp(0, wrap, 1f))
+            addView(tile(3), lp(0, wrap, 1f).apply { leftMargin = dp(8) })
         }
 
         // Content scrolls if the window is low; the buttons stay at the bottom.

@@ -12,6 +12,8 @@ import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
 import android.os.Handler
@@ -36,6 +38,8 @@ data class LiveState(
     val fuelCut: Boolean,
     val tip: String?,
     val warning: Advice?,
+    /** Engaged gear 1..5, null when clutch pressed / neutral / standing. */
+    val gear: Int? = null,
 )
 
 /** All callbacks arrive on the main thread. */
@@ -52,6 +56,7 @@ interface EngineListener {
     fun onSettingsChanged() {}
     fun onLambda(progress: Double, result: LambdaTest.Result?, error: String?) {}
     fun onStations(list: List<Station>?, error: String?) {}
+    fun onAdapterCheck(result: AdapterCheck.Result) {}
 }
 
 /**
@@ -62,6 +67,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
 
     companion object {
         private const val PRICE_REFRESH_MS = 60 * 60 * 1000L
+        val DEFAULT_TILES = listOf("SPEED", "RPM", "COOLANT", "VOLTAGE")
 
         @Volatile
         private var instance: Engine? = null
@@ -111,6 +117,12 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     private var ttsReady = false
     private val spokenAt = HashMap<String, Long>()
 
+    // Recording and GPS
+    val recorder = Recorder(File(ctx.filesDir, "aufzeichnungen"))
+    private var lastFix: Location? = null
+    private var gpsOn = false
+    private var demoKm = 0.0
+
     var connected = false
         private set
     var statusText = "Nicht verbunden"
@@ -132,6 +144,9 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     var openOnBoot = false
     var overlay = false
     var voice = false
+    var record = true
+    /** Values of the dashboard tiles (names of [TileKind]). */
+    var tiles: List<String> = DEFAULT_TILES
     /** Price alarm in €/l, 0 = off. */
     var alarmPrice = 0.0
 
@@ -173,6 +188,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         openOnBoot = prefs.getBoolean("openOnBoot", false)
         overlay = prefs.getBoolean("overlay", false)
         voice = prefs.getBoolean("voice", false)
+        record = prefs.getBoolean("record", true)
+        tiles = prefs.getString("tiles", null)?.split(',')?.takeIf { it.size == 4 } ?: DEFAULT_TILES
         alarmPrice = prefs.getFloat("alarmPrice", 0f).toDouble()
         tank.tankSizeL = prefs.getFloat("tankSize", 55f).toDouble()
         tank.usedL = prefs.getFloat("tankUsed", 0f).toDouble()
@@ -210,6 +227,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             .putBoolean("openOnBoot", openOnBoot)
             .putBoolean("overlay", overlay)
             .putBoolean("voice", voice)
+            .putBoolean("record", record)
+            .putString("tiles", tiles.joinToString(","))
             .putFloat("alarmPrice", alarmPrice.toFloat())
             .putFloat("tankSize", tank.tankSizeL.toFloat())
             .apply()
@@ -308,6 +327,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         if (s is DemoSource) demoTrip = TripTracker()
         battery.reset()
         lambda = null
+        recorder.stop()
+        startGps()
         s.start()
         notifySettings()
     }
@@ -356,6 +377,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         connected = false
         accel = null
         lambda = null
+        if (isDemo) recorder.stop()
+        stopGps()
         notifySettings()
     }
 
@@ -418,6 +441,10 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         main.post { listeners.forEach { it.onLiveValues(values, error) } }
     }
 
+    override fun onAdapterCheck(result: AdapterCheck.Result) {
+        main.post { listeners.forEach { it.onAdapterCheck(result) } }
+    }
+
     override fun onReadiness(result: Readiness?, error: String?) {
         main.post { listeners.forEach { it.onReadiness(result, error) } }
     }
@@ -472,6 +499,29 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             eco.update(dt, s.rpm, s.speedKmh, s.coolantC)
         }
         lambda?.let { lt -> processLambda(lt, now, s) }
+
+        val gear = Gears.detect(s.speedKmh, s.rpm, Gears.table(profileIndex))
+        if (record && trip.active) {
+            if (!recorder.active) {
+                recorder.start(if (isDemo) "fahrt_demo.csv" else Recordings.fileName(trip.startMs))
+            }
+            val pos: Pair<Double, Double>? = if (isDemo) {
+                demoKm += (s.speedKmh ?: 0.0) * dt / 3600.0
+                val a = demoKm / 5.0 * 2 * Math.PI // 5 km loop
+                Pair(52.4227 + 0.0072 * kotlin.math.sin(a), 10.7865 + 0.0118 * kotlin.math.cos(a))
+            } else {
+                lastFix?.takeIf { android.os.SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos < 5_000_000_000L }
+                    ?.let { Pair(it.latitude, it.longitude) }
+            }
+            recorder.add(
+                RecRow(
+                    now, s.speedKmh, s.rpm, s.mapKpa, s.coolantC, s.iatC, s.voltage, lph, s.throttlePct, gear,
+                    pos?.first, pos?.second,
+                ),
+            )
+        } else if (recorder.active && !trip.active) {
+            recorder.stop()
+        }
         if (!isDemo && dt > 0 && dt <= 10) {
             val km = (s.speedKmh ?: 0.0) * dt / 3600.0
             if (lph != null) tank.add(lph * dt / 3600.0, km)
@@ -503,14 +553,18 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             value = value,
             moving = moving,
             fuelCut = fuelCut,
-            tip = Advisor.tip(s, fuelCut),
+            tip = if (fuelCut) Advisor.tip(s, true)
+            else Gears.shiftUp(gear, s.rpm, s.mapKpa, s.coolantC, Gears.table(profileIndex).size)
+                ?.let { "Tipp: in den $it. Gang schalten" } ?: Advisor.tip(s, false),
             warning = Advisor.warning(s) ?: thermostat.advice() ?: batteryAdvice() ?: maintenanceAdvice(),
+            gear = gear,
         )
         state.warning?.let { if (it.level != Level.INFO) speak(it.text) }
         lastLive = state
         listeners.forEach { it.onLive(state) }
 
         if (++samplesSinceSave >= 40) {
+            recorder.flush()
             if (!isDemo) saveState()
             samplesSinceSave = 0
         }
@@ -525,6 +579,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         lastEcoHints = eco.hints()
         thermostat.reset()
         eco.reset()
+        recorder.stop()
         store.append(r)
         saveState()
         diag.add("Fahrt gespeichert: ${r.toCsv()}")
@@ -694,6 +749,48 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     fun importBackup(text: String) {
         stopSource()
         Backup.import(text, prefs, store)
+    }
+
+    // ---------- GPS (for the trip map) ----------
+
+    private val gpsListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            lastFix = location
+        }
+
+        @Deprecated("needed below API 29")
+        override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
+        override fun onProviderEnabled(provider: String) {}
+        override fun onProviderDisabled(provider: String) {}
+    }
+
+    fun hasGpsPermission() = granted(Manifest.permission.ACCESS_FINE_LOCATION)
+
+    /** Called after the location permission was granted. */
+    fun ensureGps() = startGps()
+
+    @SuppressLint("MissingPermission")
+    private fun startGps() {
+        if (gpsOn || !record || !hasGpsPermission()) return
+        val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+        try {
+            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, gpsListener, Looper.getMainLooper())
+                gpsOn = true
+                diag.add("GPS an")
+            } else {
+                diag.add("GPS ist ausgeschaltet – Fahrten ohne Karte")
+            }
+        } catch (e: Exception) {
+            diag.add("GPS nicht verfügbar: ${e.message}")
+        }
+    }
+
+    private fun stopGps() {
+        if (!gpsOn) return
+        (ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager)?.removeUpdates(gpsListener)
+        gpsOn = false
+        lastFix = null
     }
 
     // ---------- Fuel price ----------

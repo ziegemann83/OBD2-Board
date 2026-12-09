@@ -64,3 +64,11 @@ Releases → neueste Version (v…) als `obd2-board.apk` ab.
 Die App sucht einmal am Tag selbst nach einer neuen Version auf GitHub (Mehr → „Nach Updates suchen“ geht auch von Hand). Beim ersten Update fragt Android einmal, ob die App Updates installieren darf.
 
 Direkter Download der aktuellen Version: https://github.com/ziegemann83/OBD2-Board/releases/latest/download/obd2-board.apk
+
+## Neu in 0.7.0
+
+- Aufzeichnung jeder Fahrt mit Diagrammen und GPS-Karte (OpenStreetMap), Export als CSV und GPX
+- Ganganzeige und Schalttipp, frei wählbare Kacheln (lange drücken)
+- Freeze Frame beim Fehlerlesen, Adapter-Check
+
+Kartendaten © OpenStreetMap-Mitwirkende.

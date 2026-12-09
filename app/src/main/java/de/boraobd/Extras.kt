@@ -323,9 +323,6 @@ class HourlyPrices {
 
 // ---------- Demo ----------
 
-/** km/h per 1000 rpm in gears 1-5 (roughly a 1.4 16V Bora). */
-private val DEMO_GEARS = doubleArrayOf(7.5, 13.5, 20.0, 27.0, 34.0)
-
 /** Engine speed for the demo: gear chosen by road speed like a normal driver. */
 fun demoRpm(speedKmh: Double): Double {
     if (speedKmh < 1) return 800.0
@@ -336,7 +333,7 @@ fun demoRpm(speedKmh: Double): Double {
         speedKmh < 75 -> 3
         else -> 4
     }
-    return maxOf(900.0, speedKmh / DEMO_GEARS[gear] * 1000.0)
+    return maxOf(900.0, speedKmh / Gears.BORA_APE[gear] * 1000.0)
 }
 
 // ---------- App version ----------

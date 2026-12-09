@@ -66,7 +66,12 @@ class ObdService : Service(), EngineListener {
         try {
             val n = notification(engine.statusText)
             if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                startForeground(
+                    NOTIFICATION_ID, n,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                        // GPS for the trip map keeps working with the screen on CarPlay
+                        (if (Engine.get(this).hasGpsPermission()) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0),
+                )
             } else {
                 startForeground(NOTIFICATION_ID, n)
             }

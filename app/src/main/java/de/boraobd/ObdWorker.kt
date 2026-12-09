@@ -8,7 +8,7 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 
-enum class Request { READ_DTC, CLEAR_DTC }
+enum class Request { READ_DTC, CLEAR_DTC, LIVE_VALUES, READINESS }
 
 data class DtcResult(
     val stored: List<String> = emptyList(),
@@ -22,12 +22,19 @@ interface ObdListener {
     fun onStatus(text: String, connected: Boolean)
     fun onSample(sample: EngineSample)
     fun onDtc(result: DtcResult)
+    fun onLiveValues(values: List<LiveValue>?, error: String?)
+    fun onReadiness(result: Readiness?, error: String?)
+    fun onVehicle(fingerprint: String)
 }
 
 /** Data source: real adapter or demo. Runs in its own thread. */
 abstract class DataSource(name: String) : Thread(name) {
     @Volatile
     var running = true
+
+    /** Only poll the speed (for the 0-100 measurement: more samples per second). */
+    @Volatile
+    var speedOnly = false
     protected val requests = ConcurrentLinkedQueue<Request>()
 
     fun request(r: Request) {
@@ -45,6 +52,7 @@ class ElmBluetoothSource(
     private val adapter: BluetoothAdapter,
     private val address: String,
     private val listener: ObdListener,
+    private val log: DiagLog,
 ) : DataSource("obd-bt") {
 
     companion object {
@@ -54,6 +62,7 @@ class ElmBluetoothSource(
     private var socket: BluetoothSocket? = null
 
     override fun run() {
+        log.add("Start, Adapter $address")
         while (running) {
             try {
                 session()
@@ -61,6 +70,7 @@ class ElmBluetoothSource(
                 break
             } catch (e: Exception) {
                 if (!running) break
+                log.add("FEHLER: ${e.javaClass.simpleName}: ${e.message} / ${e.cause?.message ?: ""}")
                 listener.onStatus("${e.message ?: e.javaClass.simpleName} – neuer Versuch in 5 s", false)
             } finally {
                 closeSocket()
@@ -72,6 +82,7 @@ class ElmBluetoothSource(
             }
         }
         closeSocket()
+        log.add("Verbindung beendet")
     }
 
     private fun closeSocket() {
@@ -88,22 +99,24 @@ class ElmBluetoothSource(
             adapter.cancelDiscovery()
         } catch (_: SecurityException) {
         }
-        val attempts = listOf<() -> BluetoothSocket>(
-            { device.createRfcommSocketToServiceRecord(SPP_UUID) },
-            { device.createInsecureRfcommSocketToServiceRecord(SPP_UUID) },
-            {
+        val attempts = listOf<Pair<String, () -> BluetoothSocket>>(
+            "SPP sicher" to { device.createRfcommSocketToServiceRecord(SPP_UUID) },
+            "SPP unsicher" to { device.createInsecureRfcommSocketToServiceRecord(SPP_UUID) },
+            "Kanal 1" to {
                 // Fallback for ELM327 clones without a proper SDP record
                 val m = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
                 m.invoke(device, 1) as BluetoothSocket
             },
         )
         var last: Exception? = null
-        for (create in attempts) {
+        for ((name, create) in attempts) {
             try {
                 val s = create()
                 s.connect()
+                log.add("Bluetooth verbunden ($name)")
                 return s
             } catch (e: Exception) {
+                log.add("Bluetooth $name fehlgeschlagen: ${e.message}")
                 last = e
             }
         }
@@ -115,6 +128,7 @@ class ElmBluetoothSource(
         val input = s.inputStream
         val output = s.outputStream
         while (input.available() > 0) input.read()
+        log.add("→ $cmd")
         output.write((cmd + "\r").toByteArray(Charsets.US_ASCII))
         output.flush()
         val sb = StringBuilder()
@@ -126,10 +140,14 @@ class ElmBluetoothSource(
                 if (c == '>'.code) break
                 sb.append(c.toChar())
             } else {
-                if (System.currentTimeMillis() > deadline) throw IOException("Keine Antwort auf $cmd")
+                if (System.currentTimeMillis() > deadline) {
+                    log.add("← (Zeitüberschreitung) $sb")
+                    throw IOException("Keine Antwort auf $cmd")
+                }
                 Thread.sleep(5)
             }
         }
+        log.add("← $sb")
         return sb.toString()
     }
 
@@ -151,9 +169,31 @@ class ElmBluetoothSource(
         return DtcResult(stored, pending, mil, cleared)
     }
 
+    /** Supported PIDs 01-60 (follows the 0120 / 0140 chain). */
+    private fun allSupported(first: Set<Int>): Set<Int> {
+        val all = HashSet(first)
+        var base = 0x20
+        while (base in all && base < 0x60) {
+            val data = Elm.parsePidReply(command("01" + Pid.hex(base)), base) ?: break
+            Elm.parseSupported(data).forEach { all.add(it + base) }
+            base += 0x20
+        }
+        return all
+    }
+
+    private fun readLiveValues(supported: Set<Int>): List<LiveValue> {
+        val result = ArrayList<LiveValue>()
+        for (pid in allSupported(supported).filter { PidCatalog.isValue(it) }.sorted()) {
+            val data = Elm.parsePidReply(command("01" + Pid.hex(pid)), pid) ?: continue
+            result.add(LiveValue(pid, PidCatalog.name(pid), PidCatalog.format(pid, data)))
+        }
+        return result
+    }
+
     private fun handleRequests(supported: Set<Int>) {
         while (true) {
             val r = requests.poll() ?: return
+            log.add("Anfrage: $r")
             when (r) {
                 Request.READ_DTC -> listener.onDtc(readDtc(supported, cleared = false))
                 Request.CLEAR_DTC -> {
@@ -163,6 +203,13 @@ class ElmBluetoothSource(
                     } else {
                         listener.onDtc(DtcResult(error = "Löschen abgelehnt (Motor aus, Zündung an?): ${raw.trim()}"))
                     }
+                }
+                Request.LIVE_VALUES -> listener.onLiveValues(readLiveValues(supported), null)
+                Request.READINESS -> {
+                    val data = Elm.parsePidReply(command("0101"), Pid.MONITOR_STATUS)
+                    val r2 = data?.let { ReadinessDecoder.decode(it) }
+                    if (r2 == null) listener.onReadiness(null, "Steuergerät liefert keine Prüfbereitschaft")
+                    else listener.onReadiness(r2, null)
                 }
             }
         }
@@ -175,8 +222,9 @@ class ElmBluetoothSource(
         socket = connect(device)
 
         listener.onStatus("Adapter verbunden, initialisiere …", false)
-        command("ATZ", 5000)
+        val id = command("ATZ", 5000)
         Thread.sleep(500)
+        log.add("Adapter meldet: ${DiagLog.clean(id)}")
         for (c in listOf("ATE0", "ATL0", "ATS0", "ATH0", "ATAT1", "ATSP0")) command(c)
 
         listener.onStatus("Suche Motorsteuergerät (K-Leitung, dauert etwas) …", false)
@@ -184,6 +232,19 @@ class ElmBluetoothSource(
         val bitmap = Elm.parsePidReply(reply, Pid.SUPPORTED_01_20)
             ?: throw IOException("Motorsteuergerät antwortet nicht (Zündung an?)")
         val supported = Elm.parseSupported(bitmap)
+        try {
+            log.add("Protokoll: ${DiagLog.clean(command("ATDP"))}")
+        } catch (_: IOException) {
+        }
+        log.add("Unterstützte PIDs: " + supported.sorted().joinToString(" ") { Pid.hex(it) })
+
+        val vin = try {
+            Vin.parse(command("0902", 6000))
+        } catch (e: IOException) {
+            null
+        }
+        log.add("Fahrgestellnummer: ${vin ?: "nicht verfügbar"}")
+        listener.onVehicle(Vin.fingerprint(vin, bitmap))
 
         val airPid = when {
             Pid.MAF in supported -> Pid.MAF
@@ -206,8 +267,8 @@ class ElmBluetoothSource(
         var failures = 0
         while (running) {
             handleRequests(supported)
-            val pids = ArrayList(fast)
-            if (slow.isNotEmpty()) pids.add(slow[cycle % slow.size])
+            val pids = if (speedOnly) arrayListOf(Pid.SPEED) else ArrayList(fast)
+            if (!speedOnly && slow.isNotEmpty()) pids.add(slow[cycle % slow.size])
             for (pid in pids) {
                 val raw = command("01" + Pid.hex(pid))
                 val data = Elm.parsePidReply(raw, pid)
@@ -220,9 +281,11 @@ class ElmBluetoothSource(
                 }
             }
             if (failures > 6) throw IOException("Verbindung zum Steuergerät verloren")
-            if (cycle % 15 == 0) voltage = Elm.parseVoltage(command("ATRV")) ?: voltage
-            if (cycle % 40 == 0 && Pid.MONITOR_STATUS in supported) {
-                Elm.parsePidReply(command("0101"), Pid.MONITOR_STATUS)?.let { mil = Elm.parseMil(it) }
+            if (!speedOnly) {
+                if (cycle % 15 == 0) voltage = Elm.parseVoltage(command("ATRV")) ?: voltage
+                if (cycle % 40 == 0 && Pid.MONITOR_STATUS in supported) {
+                    Elm.parsePidReply(command("0101"), Pid.MONITOR_STATUS)?.let { mil = Elm.parseMil(it) }
+                }
             }
             cycle++
 
@@ -247,11 +310,14 @@ class ElmBluetoothSource(
     }
 }
 
+/** km/h per 1000 rpm in gears 1-5 (VW Bora 1.4 16V, 5-speed). */
+
 /** Demo without car: simulated drive (accelerate, cruise, overrun, idle). */
-class DemoSource(private val listener: ObdListener) : DataSource("obd-demo") {
+class DemoSource(private val listener: ObdListener, private val log: DiagLog) : DataSource("obd-demo") {
     private var demoCodes = listOf("P0171", "P0420")
 
     override fun run() {
+        log.add("Demo gestartet")
         listener.onStatus("Demo-Modus (simulierte Fahrt, wird nicht gespeichert)", true)
         var t = 0.0
         while (running) {
@@ -262,6 +328,23 @@ class DemoSource(private val listener: ObdListener) : DataSource("obd-demo") {
                         demoCodes = emptyList()
                         listener.onDtc(DtcResult(cleared = true, milOn = false))
                     }
+                    Request.LIVE_VALUES -> listener.onLiveValues(
+                        listOf(
+                            LiveValue(0x04, PidCatalog.name(0x04), "38 %"),
+                            LiveValue(0x05, PidCatalog.name(0x05), "88 °C"),
+                            LiveValue(0x0B, PidCatalog.name(0x0B), "47 kPa"),
+                            LiveValue(0x0C, PidCatalog.name(0x0C), "2650 U/min"),
+                            LiveValue(0x0E, PidCatalog.name(0x0E), "24,5 ° v. OT"),
+                            LiveValue(0x14, PidCatalog.name(0x14), "0,450 V · 1,6 %"),
+                            LiveValue(0x15, PidCatalog.name(0x15), "0,720 V"),
+                            LiveValue(0x1C, PidCatalog.name(0x1C), "EOBD (Europa)"),
+                        ),
+                        null,
+                    )
+                    Request.READINESS -> listener.onReadiness(
+                        ReadinessDecoder.decode(intArrayOf(if (demoCodes.isEmpty()) 0x00 else 0x82, 0x07, 0x65, 0x01)),
+                        null,
+                    )
                 }
             }
             val phase = t % 60
@@ -269,15 +352,14 @@ class DemoSource(private val listener: ObdListener) : DataSource("obd-demo") {
             val map: Double
             var fuelStatus = 2
             when {
-                phase < 10 -> { speed = phase * 9; map = 85.0 }          // accelerate
-                phase < 35 -> { speed = 90.0; map = 50.0 }               // cruise
-                phase < 45 -> { speed = 90 - (phase - 35) * 8; map = 22.0; fuelStatus = 4 } // overrun
-                else -> { speed = 0.0; map = 34.0 }                       // idle
+                phase < 12 -> { speed = phase * 7.5; map = 85.0 }        // accelerate (0-90 in 12 s)
+                phase < 37 -> { speed = 90.0; map = 47.0 }               // cruise in 5th gear
+                phase < 47 -> { speed = 90 - (phase - 37) * 8; map = 22.0; fuelStatus = 4 } // overrun
+                else -> { speed = 0.0; map = 30.0 }                       // idle
             }
-            val rpm = if (speed < 1) 820.0 else 1200 + speed * 25
             listener.onSample(
                 EngineSample(
-                    rpm = rpm, speedKmh = speed, mapKpa = map, iatC = 28.0,
+                    rpm = demoRpm(speed), speedKmh = speed, mapKpa = map, iatC = 28.0,
                     stftPct = 1.5, ltftPct = 2.3, fuelStatus = fuelStatus,
                     coolantC = minOf(90.0, 40 + t), voltage = 14.1,
                     milOn = demoCodes.isNotEmpty(), dtcCount = demoCodes.size,
@@ -290,5 +372,6 @@ class DemoSource(private val listener: ObdListener) : DataSource("obd-demo") {
             }
             t += 0.25
         }
+        log.add("Demo beendet")
     }
 }

@@ -136,3 +136,44 @@ class GraphView(context: Context, private val data: GraphData) : View(context) {
         canvas.drawPath(path, line)
     }
 }
+
+/** Bar chart: one bar per month (average consumption), label below, value above. */
+class BarChart(context: Context) : View(context) {
+    var bars: List<Pair<String, Double?>> = emptyList()
+        set(v) { field = v; invalidate() }
+    private val d = resources.displayMetrics.density
+    private val bar = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Theme.MUTED
+        textSize = 13f * resources.displayMetrics.scaledDensity
+        textAlign = Paint.Align.CENTER
+    }
+    private val value = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Theme.TEXT
+        textSize = 14f * resources.displayMetrics.scaledDensity
+        textAlign = Paint.Align.CENTER
+        typeface = android.graphics.Typeface.create("sans-serif-condensed", android.graphics.Typeface.BOLD)
+    }
+    private val rect = RectF()
+
+    override fun onDraw(canvas: Canvas) {
+        if (bars.isEmpty()) return
+        val max = maxOf(10.0, bars.mapNotNull { it.second }.maxOrNull() ?: 0.0)
+        val slot = width.toFloat() / bars.size
+        val bottom = height - text.textSize - 8 * d
+        val top = value.textSize + 6 * d
+        bars.forEachIndexed { i, (label, v) ->
+            val cx = slot * i + slot / 2
+            canvas.drawText(label, cx, height - 4 * d, text)
+            if (v == null) {
+                canvas.drawText("–", cx, bottom - 4 * d, text)
+                return@forEachIndexed
+            }
+            val h = ((v / max) * (bottom - top)).toFloat()
+            bar.color = Theme.zone(v)
+            rect.set(cx - slot * 0.28f, bottom - h, cx + slot * 0.28f, bottom)
+            canvas.drawRoundRect(rect, 6 * d, 6 * d, bar)
+            canvas.drawText(String.format(java.util.Locale.GERMANY, "%.1f", v), cx, bottom - h - 6 * d, value)
+        }
+    }
+}

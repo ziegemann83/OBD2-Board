@@ -1,17 +1,20 @@
-## OBD2 Board 0.3.1
+## OBD2 Board 0.4.0
 
-Die App heißt jetzt **OBD2 Board** (vorher „Bora OBD“). Funktionen und Design sind unverändert.
+**Neu**
+- **Läuft im Hintergrund:** Verbindung und Fahrtenbuch laufen weiter, auch wenn CarPlay im Vollbild ist. Eine Benachrichtigung zeigt den Verbrauch; dort lässt sich die App auch beenden.
+- **Autostart:** Beim Einschalten der OttoScreen verbindet sich die App von selbst mit dem Adapter (abschaltbar, optional öffnet sie sich auch).
+- **Schwebende Anzeige über CarPlay:** kleine, verschiebbare Verbrauchsanzeige (in den Einstellungen einschalten).
+- **Mehr-Menü** mit:
+  - **Live-Werte:** alles, was das Steuergerät liefert (Lambdasonden, Zündzeitpunkt, Saugrohrdruck …)
+  - **AU-/TÜV-Check:** Prüfbereitschaft (Readiness) von Kat, Lambdasonden usw.
+  - **Wartung:** Ölwechsel, Zündkerzen, Luftfilter, Zahnriemen nach Kilometern, mit Hinweis wenn fällig
+  - **0–100 km/h** messen, mit Bestwert
+  - **Statistik:** Verbrauch pro Monat als Diagramm, günstigste Tankzeit
+  - **Diagnose-Protokoll:** zeigt die Kommunikation mit dem Adapter, mit „Teilen“ zum Verschicken
+- **Auto wird erkannt:** Beim ersten Verbinden fragt die App einmal, welches Auto das ist, danach wählt sie das Profil selbst.
+- Fahrtenbuch merkt sich das Fahrzeug je Fahrt.
 
-**Installation:** `obd2-board.apk` unten herunterladen und öffnen. Version 0.3.0 wird dabei einfach
-aktualisiert – Fahrtenbuch und Einstellungen bleiben erhalten.
+**Korrigiert**
+- Demo-Fahrt mit realistischer Drehzahl (Gänge statt fester Formel): bei 90 km/h jetzt ca. 2650 U/min und ca. 5 l/100 km statt zu hoher 7 l/100 km. Die Rechnung im Auto selbst war davon nicht betroffen.
 
-### Funktionen
-- Momentanverbrauch (l/100 km, im Stand l/h) mit Segmentskala, Farbzonen und Verlaufskurve
-- Splitscreen neben CarPlay: kompakte Ansicht unter 760 dp Breite
-- Diese Fahrt: km, Liter, Ø, Kosten
-- Automatisches Fahrtenbuch mit Woche / Monat / Gesamt und CSV-Export
-- Spritpreis automatisch: E5-Durchschnitt der letzten 7 Tage (Tankerkönig-Schlüssel nötig)
-- Reichweite und Korrekturfaktor aus dem Tankbeleg
-- Fehlerspeicher lesen und löschen mit deutschen Erklärungen
-- Warnungen mit Ton (Kühlwasser, Ladung, Kaltstart, Gemisch) und Schaltempfehlung
-- Fahrzeugprofile: VW Bora 1.4 16V (APE), Skoda Octavia 1U 1.6
+**Hinweis:** Bei der ersten Nutzung fragt Android nach Benachrichtigungen. Bitte erlauben, sonst kann der Hintergrunddienst nicht laufen.

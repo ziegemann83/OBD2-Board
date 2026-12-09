@@ -1,0 +1,547 @@
+package de.boraobd
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.location.LocationManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import java.io.File
+import java.util.Calendar
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
+
+data class Profile(val name: String, val displacementL: Double)
+
+val PROFILES = listOf(
+    Profile("VW Bora 1.4 16V (APE)", 1.390),
+    Profile("Skoda Octavia 1U 1.6", 1.595),
+)
+
+/** What the screen, the notification and the floating display show. */
+data class LiveState(
+    val sample: EngineSample,
+    val value: Double?,
+    val moving: Boolean,
+    val fuelCut: Boolean,
+    val tip: String?,
+    val warning: Advice?,
+)
+
+/** All callbacks arrive on the main thread. */
+interface EngineListener {
+    fun onLive(state: LiveState) {}
+    fun onStatus(text: String, ok: Boolean) {}
+    fun onTripChanged() {}
+    fun onTripFinished(r: TripRecord) {}
+    fun onDtc(r: DtcResult) {}
+    fun onLiveValues(values: List<LiveValue>?, error: String?) {}
+    fun onReadiness(r: Readiness?, error: String?) {}
+    fun onVehicleUnknown(fingerprint: String) {}
+    fun onAccel(state: AccelTimer.State, resultS: Double?) {}
+    fun onSettingsChanged() {}
+}
+
+/**
+ * Everything that has to keep running without the screen: connection, consumption,
+ * logbook, tank, prices. One instance per app process; used by the screen and the service.
+ */
+class Engine private constructor(private val ctx: Context) : ObdListener {
+
+    companion object {
+        private const val PRICE_REFRESH_MS = 60 * 60 * 1000L
+
+        @Volatile
+        private var instance: Engine? = null
+
+        fun get(context: Context): Engine =
+            instance ?: synchronized(this) {
+                instance ?: Engine(context.applicationContext).also { instance = it }
+            }
+    }
+
+    enum class StartResult { OK, NO_PERMISSION, NO_BLUETOOTH, BLUETOOTH_OFF, NO_DEVICE }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val listeners = CopyOnWriteArrayList<EngineListener>()
+    val prefs: SharedPreferences = ctx.getSharedPreferences("bora-obd", Context.MODE_PRIVATE)
+    val store = TripStore(File(ctx.filesDir, "fahrten.csv"))
+    val diag = DiagLog()
+    val calc = FuelCalculator()
+    val tank = FuelTank()
+    val graphData = GraphData()
+    private val realTrip = TripTracker()
+    private var demoTrip = TripTracker()
+    var prices = PriceHistory.deserialize(prefs.getString("prices", null))
+        private set
+    val hourly = HourlyPrices.deserialize(prefs.getString("pricesHourly", null))
+    private val smoothPer100 = Smoother()
+    private val smoothLph = Smoother()
+    private var lastSampleMs = 0L
+    private var lastGraphMs = 0L
+    private var samplesSinceSave = 0
+    private var source: DataSource? = null
+    private var accel: AccelTimer? = null
+
+    var connected = false
+        private set
+    var statusText = "Nicht verbunden"
+        private set
+    var statusOk = false
+        private set
+    var lastLive: LiveState? = null
+        private set
+    var priceInfo = ""
+        private set
+
+    // Settings
+    var profileIndex = 0
+        private set
+    var manualPrice = 1.75
+    var autoPrice = true
+    var apiKey = ""
+    var autostart = true
+    var openOnBoot = false
+    var overlay = false
+
+    /** Set by the screen: the floating display is only shown while the app is not visible. */
+    var activityVisible = false
+        set(v) {
+            field = v
+            notifySettings()
+        }
+
+    val isDemo get() = source is DemoSource
+    val trip: TripTracker get() = if (isDemo) demoTrip else realTrip
+    val isRunning get() = source != null
+    val accelState get() = accel?.state
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (!isDemo) realTrip.checkTimeout(System.currentTimeMillis())?.let { tripFinished(it) }
+            listeners.forEach { it.onTripChanged() }
+            main.postDelayed(this, 5000)
+        }
+    }
+
+    private val priceRefresher = object : Runnable {
+        override fun run() {
+            refreshPrice()
+            main.postDelayed(this, PRICE_REFRESH_MS)
+        }
+    }
+
+    init {
+        profileIndex = prefs.getInt("profile", 0).coerceIn(0, PROFILES.size - 1)
+        calc.displacementL = PROFILES[profileIndex].displacementL
+        calc.calibration = prefs.getFloat("calibration", 1.0f).toDouble()
+        manualPrice = prefs.getFloat("price", 1.75f).toDouble()
+        autoPrice = prefs.getBoolean("autoPrice", true)
+        apiKey = prefs.getString("apiKey", "") ?: ""
+        autostart = prefs.getBoolean("autostart", true)
+        openOnBoot = prefs.getBoolean("openOnBoot", false)
+        overlay = prefs.getBoolean("overlay", false)
+        tank.tankSizeL = prefs.getFloat("tankSize", 55f).toDouble()
+        tank.usedL = prefs.getFloat("tankUsed", 0f).toDouble()
+        tank.km = prefs.getFloat("tankKm", 0f).toDouble()
+        tank.hasFill = prefs.getBoolean("tankHasFill", false)
+        realTrip.restoreState(prefs.getString("tripState", null))
+        realTrip.vehicle = profileIndex
+        realTrip.checkTimeout(System.currentTimeMillis())?.let { store.append(it) }
+        main.postDelayed(ticker, 5000)
+        main.postDelayed(priceRefresher, 3000)
+        diag.add("App gestartet, Profil ${PROFILES[profileIndex].name}")
+    }
+
+    fun addListener(l: EngineListener) {
+        listeners.addIfAbsent(l)
+    }
+
+    fun removeListener(l: EngineListener) {
+        listeners.remove(l)
+    }
+
+    private fun notifySettings() = listeners.forEach { it.onSettingsChanged() }
+
+    // ---------- Settings ----------
+
+    fun saveSettings() {
+        calc.displacementL = PROFILES[profileIndex].displacementL
+        prefs.edit()
+            .putInt("profile", profileIndex)
+            .putFloat("calibration", calc.calibration.toFloat())
+            .putFloat("price", manualPrice.toFloat())
+            .putBoolean("autoPrice", autoPrice)
+            .putString("apiKey", apiKey)
+            .putBoolean("autostart", autostart)
+            .putBoolean("openOnBoot", openOnBoot)
+            .putBoolean("overlay", overlay)
+            .putFloat("tankSize", tank.tankSizeL.toFloat())
+            .apply()
+        notifySettings()
+        listeners.forEach { it.onTripChanged() }
+    }
+
+    fun setProfile(index: Int) {
+        profileIndex = index.coerceIn(0, PROFILES.size - 1)
+        realTrip.vehicle = profileIndex
+        saveSettings()
+    }
+
+    fun saveState() {
+        prefs.edit()
+            .putString("tripState", realTrip.saveState())
+            .putFloat("tankUsed", tank.usedL.toFloat())
+            .putFloat("tankKm", tank.km.toFloat())
+            .putBoolean("tankHasFill", tank.hasFill)
+            .putString("prices", prices.serialize())
+            .putString("pricesHourly", hourly.serialize())
+            .putString("odo$profileIndex", odometer().toString())
+            .apply()
+    }
+
+    // ---------- Odometer and maintenance (per vehicle) ----------
+
+    private var odoCache = HashMap<Int, Double>()
+
+    fun odometer(profile: Int = profileIndex): Double =
+        odoCache.getOrPut(profile) { prefs.getString("odo$profile", null)?.toDoubleOrNull() ?: 0.0 }
+
+    fun hasOdometer(profile: Int = profileIndex) = prefs.contains("odo$profile") || odoCache.containsKey(profile)
+
+    fun setOdometer(km: Double) {
+        odoCache[profileIndex] = km
+        prefs.edit().putString("odo$profileIndex", km.toString()).apply()
+        listeners.forEach { it.onTripChanged() }
+    }
+
+    fun maintenance(): Maintenance = Maintenance.deserialize(prefs.getString("maint$profileIndex", null))
+
+    fun saveMaintenance(m: Maintenance) {
+        prefs.edit().putString("maint$profileIndex", m.serialize()).apply()
+    }
+
+    private fun maintenanceAdvice(): Advice? {
+        if (!hasOdometer()) return null
+        val (item, rest) = maintenance().due(odometer()).firstOrNull() ?: return null
+        return if (rest < 0) {
+            Advice("${item.name} überfällig (${(-rest).toInt()} km)", Level.WARN)
+        } else {
+            Advice("${item.name} fällig in ${rest.toInt()} km", Level.INFO)
+        }
+    }
+
+    // ---------- Vehicle recognition ----------
+
+    override fun onVehicle(fingerprint: String) {
+        main.post {
+            diag.add("Fahrzeug-Kennung: $fingerprint")
+            val known = prefs.getInt("vehicle:$fingerprint", -1)
+            when {
+                known in PROFILES.indices && known != profileIndex -> {
+                    setProfile(known)
+                    diag.add("Profil automatisch gewechselt: ${PROFILES[known].name}")
+                }
+                known < 0 -> {
+                    prefs.edit().putString("pendingVehicle", fingerprint).apply()
+                    listeners.forEach { it.onVehicleUnknown(fingerprint) }
+                }
+            }
+        }
+    }
+
+    val pendingVehicle: String? get() = prefs.getString("pendingVehicle", null)
+
+    fun assignVehicle(fingerprint: String, profile: Int) {
+        prefs.edit().putInt("vehicle:$fingerprint", profile).remove("pendingVehicle").apply()
+        setProfile(profile)
+    }
+
+    // ---------- Data sources ----------
+
+    private fun granted(p: String) = ctx.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+
+    fun hasBtPermission() = Build.VERSION.SDK_INT < 31 || granted(Manifest.permission.BLUETOOTH_CONNECT)
+
+    private fun startSource(s: DataSource) {
+        source?.shutdown()
+        source = s
+        connected = false
+        lastSampleMs = 0L
+        smoothPer100.reset()
+        smoothLph.reset()
+        if (s is DemoSource) demoTrip = TripTracker()
+        s.start()
+        notifySettings()
+    }
+
+    /** Connects to the saved adapter unless already running. */
+    fun start(): StartResult = if (source != null) StartResult.OK else startAdapter()
+
+    @SuppressLint("MissingPermission")
+    fun startAdapter(): StartResult {
+        if (!hasBtPermission()) {
+            setStatus("Bluetooth-Berechtigung fehlt – App öffnen", false)
+            return StartResult.NO_PERMISSION
+        }
+        val bt = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+        if (bt == null) {
+            stopSource()
+            setStatus("Dieses Gerät hat kein Bluetooth", false)
+            return StartResult.NO_BLUETOOTH
+        }
+        if (!bt.isEnabled) {
+            stopSource()
+            setStatus("Bluetooth ist aus – einschalten und neu verbinden", false)
+            return StartResult.BLUETOOTH_OFF
+        }
+        val address = prefs.getString("address", null)
+        if (address == null) {
+            setStatus("Kein Adapter gewählt – „Mehr“ → Adapter", false)
+            return StartResult.NO_DEVICE
+        }
+        startSource(ElmBluetoothSource(bt, address, this, diag))
+        return StartResult.OK
+    }
+
+    fun setAdapter(address: String) {
+        prefs.edit().putString("address", address).apply()
+        diag.add("Adapter gewählt: $address")
+        stopSource()
+        startAdapter()
+    }
+
+    fun startDemo() = startSource(DemoSource(this, diag))
+
+    fun stopSource() {
+        source?.shutdown()
+        source = null
+        connected = false
+        accel = null
+        notifySettings()
+    }
+
+    /** Stops everything (notification "Beenden"). */
+    fun stopAll() {
+        if (!isDemo) realTrip.finish()?.let { tripFinished(it) }
+        saveState()
+        stopSource()
+        setStatus("Beendet", false)
+    }
+
+    /** Sends a request to the adapter; false if not connected. */
+    fun request(r: Request): Boolean {
+        val s = source ?: return false
+        if (!connected) return false
+        s.request(r)
+        return true
+    }
+
+    // ---------- 0-100 ----------
+
+    fun startAccel() {
+        accel = AccelTimer()
+        source?.speedOnly = true
+        diag.add("0–100-Messung gestartet")
+        listeners.forEach { it.onAccel(AccelTimer.State.WAIT_STOP, null) }
+    }
+
+    fun cancelAccel() {
+        accel = null
+        source?.speedOnly = false
+    }
+
+    fun bestAccel(): Double? = prefs.getFloat("best0100_$profileIndex", 0f).toDouble().takeIf { it > 0 }
+
+    // ---------- ObdListener (worker thread) ----------
+
+    private fun setStatus(text: String, ok: Boolean) {
+        statusText = text
+        statusOk = ok
+        listeners.forEach { it.onStatus(text, ok) }
+    }
+
+    override fun onStatus(text: String, connected: Boolean) {
+        main.post {
+            this.connected = connected
+            setStatus(text, connected)
+        }
+    }
+
+    override fun onSample(sample: EngineSample) {
+        main.post { process(sample) }
+    }
+
+    override fun onDtc(result: DtcResult) {
+        main.post { listeners.forEach { it.onDtc(result) } }
+    }
+
+    override fun onLiveValues(values: List<LiveValue>?, error: String?) {
+        main.post { listeners.forEach { it.onLiveValues(values, error) } }
+    }
+
+    override fun onReadiness(result: Readiness?, error: String?) {
+        main.post { listeners.forEach { it.onReadiness(result, error) } }
+    }
+
+    // ---------- Processing ----------
+
+    fun currentPrice(): Double =
+        if (autoPrice) prices.weeklyAverage(PriceHistory.epochDay(System.currentTimeMillis())) ?: manualPrice
+        else manualPrice
+
+    private fun process(s: EngineSample) {
+        val now = System.currentTimeMillis()
+        val dt = if (lastSampleMs == 0L) 0.0 else (now - lastSampleMs) / 1000.0
+        lastSampleMs = now
+
+        accel?.let { a ->
+            val speed = s.speedKmh
+            if (speed != null && a.onSpeed(now, speed)) {
+                if (a.state == AccelTimer.State.DONE) {
+                    val r = a.resultS
+                    if (r != null && (bestAccel() == null || r < bestAccel()!!)) {
+                        prefs.edit().putFloat("best0100_$profileIndex", r.toFloat()).apply()
+                    }
+                    diag.add("0–100 gemessen: $r s")
+                    source?.speedOnly = false
+                    accel = null
+                }
+                listeners.forEach { it.onAccel(a.state, a.resultS) }
+            }
+        }
+
+        val lph = calc.litersPerHour(s)
+        val fuelCut = calc.isFuelCut(s)
+        trip.update(now, s.rpm, lph, s.speedKmh, dt, currentPrice())?.let { tripFinished(it) }
+        if (!isDemo && dt > 0 && dt <= 10) {
+            val km = (s.speedKmh ?: 0.0) * dt / 3600.0
+            if (lph != null) tank.add(lph * dt / 3600.0, km)
+            odoCache[profileIndex] = odometer() + km
+        }
+
+        var value: Double? = null
+        var moving = false
+        var graphValue = Double.NaN
+        if (lph != null) {
+            val per100 = calc.litersPer100km(lph, s.speedKmh)
+            if (per100 != null) {
+                smoothLph.reset()
+                value = smoothPer100.next(minOf(per100, 99.9))
+                moving = true
+                graphValue = value
+            } else {
+                smoothPer100.reset()
+                value = smoothLph.next(lph)
+            }
+        }
+        if (now - lastGraphMs >= 1000) {
+            graphData.push(graphValue)
+            lastGraphMs = now
+        }
+
+        val state = LiveState(
+            sample = s,
+            value = value,
+            moving = moving,
+            fuelCut = fuelCut,
+            tip = Advisor.tip(s, fuelCut),
+            warning = Advisor.warning(s) ?: maintenanceAdvice(),
+        )
+        lastLive = state
+        listeners.forEach { it.onLive(state) }
+
+        if (++samplesSinceSave >= 40) {
+            if (!isDemo) saveState()
+            samplesSinceSave = 0
+        }
+    }
+
+    private fun tripFinished(r: TripRecord) {
+        store.append(r)
+        saveState()
+        diag.add("Fahrt gespeichert: ${r.toCsv()}")
+        listeners.forEach { it.onTripFinished(r) }
+    }
+
+    fun rangeKm(): Double? = tank.rangeKm(TripStats.summarize(store.load()).avgPer100 ?: 7.0)
+
+    /** Fill-up: returns the suggested calibration factor (or null). */
+    fun refuel(liters: Double): Double? {
+        val s = tank.refuel(liters, calc.calibration)
+        saveState()
+        listeners.forEach { it.onTripChanged() }
+        return s
+    }
+
+    fun setCalibration(f: Double) {
+        calc.calibration = f.coerceIn(0.5, 1.5)
+        saveSettings()
+    }
+
+    // ---------- Fuel price ----------
+
+    @SuppressLint("MissingPermission")
+    private fun location(): Pair<Double, Double>? {
+        if (granted(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            val best = lm?.getProviders(true)
+                ?.mapNotNull { p -> try { lm.getLastKnownLocation(p) } catch (e: Exception) { null } }
+                ?.maxByOrNull { it.time }
+            if (best != null) {
+                prefs.edit().putFloat("lat", best.latitude.toFloat()).putFloat("lng", best.longitude.toFloat()).apply()
+                return Pair(best.latitude, best.longitude)
+            }
+        }
+        if (!prefs.contains("lat")) return null
+        return Pair(prefs.getFloat("lat", 0f).toDouble(), prefs.getFloat("lng", 0f).toDouble())
+    }
+
+    fun refreshPrice() {
+        if (!autoPrice) return notifySettings()
+        if (apiKey.isBlank()) {
+            priceInfo = "kein Tankerkönig-Schlüssel"
+            return notifySettings()
+        }
+        val loc = location()
+        if (loc == null) {
+            priceInfo = "kein Standort"
+            return notifySettings()
+        }
+        val key = apiKey
+        Thread {
+            try {
+                val avg = TankerkoenigClient.fetchE5Average(key, loc.first, loc.second)
+                main.post {
+                    val now = System.currentTimeMillis()
+                    prices.add(PriceHistory.epochDay(now), avg)
+                    hourly.add(Calendar.getInstance().apply { timeInMillis = now }.get(Calendar.HOUR_OF_DAY), avg)
+                    priceInfo = "heute hier " + String.format(Locale.GERMANY, "%.3f €", avg)
+                    diag.add("Spritpreis E5: $avg")
+                    saveState()
+                    notifySettings()
+                }
+            } catch (e: Exception) {
+                main.post {
+                    priceInfo = "Abruf fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}"
+                    diag.add("Spritpreis-Abruf fehlgeschlagen: ${e.message}")
+                    notifySettings()
+                }
+            }
+        }.start()
+    }
+
+    fun priceLabel(): String {
+        val weekly = prices.weeklyAverage(PriceHistory.epochDay(System.currentTimeMillis()))
+        fun f(v: Double) = String.format(Locale.GERMANY, "%.3f €", v)
+        return when {
+            !autoPrice -> "E5 ${f(manualPrice)} (manuell)"
+            weekly != null -> "E5 Ø 7 Tage ${f(weekly)}"
+            else -> "E5 ${f(manualPrice)} (manuell)"
+        }
+    }
+}

@@ -11,6 +11,8 @@ data class TripRecord(
     val km: Double,
     val liters: Double,
     val cost: Double,
+    /** Index of the vehicle profile, -1 = unknown (older entries). */
+    val vehicle: Int = -1,
 ) {
     val avgPer100: Double?
         get() = if (km < 0.5) null else liters / km * 100.0
@@ -21,16 +23,20 @@ data class TripRecord(
         String.format(Locale.US, "%.3f", km),
         String.format(Locale.US, "%.3f", liters),
         String.format(Locale.US, "%.2f", cost),
+        vehicle.toString(),
     ).joinToString(";")
 
     companion object {
-        const val CSV_HEADER = "start_ms;dauer_s;km;liter;kosten_eur"
+        const val CSV_HEADER = "start_ms;dauer_s;km;liter;kosten_eur;fahrzeug"
 
         fun fromCsv(line: String): TripRecord? {
             val p = line.trim().split(';')
             if (p.size < 5) return null
             return try {
-                TripRecord(p[0].toLong(), p[1].toLong(), p[2].toDouble(), p[3].toDouble(), p[4].toDouble())
+                TripRecord(
+                    p[0].toLong(), p[1].toLong(), p[2].toDouble(), p[3].toDouble(), p[4].toDouble(),
+                    p.getOrNull(5)?.toIntOrNull() ?: -1,
+                )
             } catch (e: NumberFormatException) {
                 null
             }
@@ -85,10 +91,12 @@ class TripTracker(
     fun checkTimeout(nowMs: Long): TripRecord? =
         if (active && nowMs - lastActiveMs > engineOffTimeoutMs) finish() else null
 
+    var vehicle = -1
+
     fun finish(): TripRecord? {
         if (!active) return null
         active = false
-        val rec = TripRecord(startMs, (lastActiveMs - startMs) / 1000, km, liters, cost)
+        val rec = TripRecord(startMs, (lastActiveMs - startMs) / 1000, km, liters, cost, vehicle)
         return if (rec.km >= minKm) rec else null
     }
 

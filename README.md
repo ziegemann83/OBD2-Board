@@ -43,3 +43,12 @@ einem ELM327-Bluetooth-Adapter (z. B. Ricokey).
 ## APK
 Jeder Push auf `main` baut die APK per GitHub Actions und legt sie unter
 Releases → neueste Version (v…) als `obd2-board.apk` ab.
+
+## Neu in 0.4.0
+
+- Hintergrunddienst mit Benachrichtigung, Autostart beim Einschalten der OttoScreen
+- Schwebende Verbrauchsanzeige über CarPlay (Einstellungen → „Schwebende Verbrauchsanzeige“, Android fragt nach „Über anderen Apps einblenden“)
+- Mehr-Menü: Live-Werte, AU-/TÜV-Check, Wartung, 0–100 km/h, Statistik, Diagnose-Protokoll
+- Automatische Fahrzeugerkennung (über die Fahrgestellnummer oder die vom Steuergerät unterstützten Werte)
+
+**Wenn etwas nicht klappt:** Mehr → Diagnose-Protokoll → Teilen und das Protokoll schicken.

@@ -1,14 +1,11 @@
 package de.boraobd
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.DialogInterface
 import android.content.Intent
-import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -17,13 +14,11 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
-import android.location.LocationManager
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
@@ -43,52 +38,31 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class Profile(val name: String, val displacementL: Double)
-
-class MainActivity : Activity(), ObdListener {
+/** Screen only: shows what [Engine] measures and passes input on to it. */
+class MainActivity : Activity(), EngineListener {
 
     companion object {
         private const val REQ_PERMS = 1
-        private const val PRICE_REFRESH_MS = 3 * 60 * 60 * 1000L
         /** Below this width (e.g. split screen next to CarPlay) the compact layout is used. */
         private const val COMPACT_BELOW_DP = 760
-        private val PROFILES = listOf(
-            Profile("VW Bora 1.4 16V (APE)", 1.390),
-            Profile("Skoda Octavia 1U 1.6", 1.595),
-        )
     }
 
-    private val ui = Handler(Looper.getMainLooper())
-    private lateinit var prefs: SharedPreferences
-    private lateinit var store: TripStore
-    private val calc = FuelCalculator()
-    private val realTrip = TripTracker()
-    private var demoTrip = TripTracker()
-    private val tank = FuelTank()
-    private var prices = PriceHistory()
-    private val smoothPer100 = Smoother()
-    private val smoothLph = Smoother()
-    private val graphData = GraphData()
-    private var lastSampleMs = 0L
-    private var lastGraphMs = 0L
-    private var samplesSinceSave = 0
-    private var source: DataSource? = null
-    private var connected = false
-    private var profileIndex = 0
-    private var manualPrice = 1.75
-    private var autoPrice = true
-    private var apiKey = ""
-    private var priceInfo = ""
+    private lateinit var engine: Engine
     private var lastAlarm: String? = null
-    private var dtcDialog: AlertDialog? = null
     private var tone: ToneGenerator? = null
     private var compact: Boolean? = null
     private lateinit var root: FrameLayout
+
+    // Open dialogs that receive results from the adapter
+    private var dtcDialog: AlertDialog? = null
+    private var liveDialog: AlertDialog? = null
+    private var readinessDialog: AlertDialog? = null
+    private var accelDialog: AlertDialog? = null
+    private var vehicleDialogShown = false
 
     // Views are created once and re-parented when switching between wide and compact layout.
     private lateinit var statusDot: View
@@ -115,60 +89,47 @@ class MainActivity : Activity(), ObdListener {
     private lateinit var voltText: TextView
     private var demoButton: View? = null
 
-    private val isDemo get() = source is DemoSource
-    private val trip get() = if (isDemo) demoTrip else realTrip
-
-    private val ticker = object : Runnable {
-        override fun run() {
-            if (!isDemo) realTrip.checkTimeout(System.currentTimeMillis())?.let { tripFinished(it) }
-            updateTrip()
-            ui.postDelayed(this, 5000)
-        }
-    }
-
-    private val priceRefresher = object : Runnable {
-        override fun run() {
-            refreshPrice()
-            ui.postDelayed(this, PRICE_REFRESH_MS)
-        }
-    }
-
     // ---------- Lifecycle ----------
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        prefs = getSharedPreferences("bora-obd", MODE_PRIVATE)
-        store = TripStore(File(filesDir, "fahrten.csv"))
-        loadSettings()
-        realTrip.restoreState(prefs.getString("tripState", null))
-        tank.usedL = prefs.getFloat("tankUsed", 0f).toDouble()
-        tank.km = prefs.getFloat("tankKm", 0f).toDouble()
-        tank.hasFill = prefs.getBoolean("tankHasFill", false)
-        prices = PriceHistory.deserialize(prefs.getString("prices", null))
+        engine = Engine.get(this)
         tone = try {
             ToneGenerator(AudioManager.STREAM_NOTIFICATION, 90)
         } catch (e: RuntimeException) {
             null
         }
-
         createViews()
         root = FrameLayout(this).apply { setBackgroundColor(Theme.BG) }
         setContentView(root)
         applyLayout(resources.configuration.screenWidthDp)
 
-        realTrip.checkTimeout(System.currentTimeMillis())?.let { tripFinished(it) }
-        updateTrip()
-        updatePriceText()
-
         val missing = neededPermissions()
-        if (missing.isNotEmpty()) {
-            requestPermissions(missing.toTypedArray(), REQ_PERMS)
-        } else {
-            startAdapter()
-        }
-        ui.postDelayed(ticker, 5000)
-        ui.postDelayed(priceRefresher, 3000)
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), REQ_PERMS) else connect()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        engine.addListener(this)
+        engine.activityVisible = true
+        setStatus(engine.statusText, engine.statusOk)
+        engine.lastLive?.let { render(it) }
+        updateTrip()
+        onSettingsChanged()
+        engine.pendingVehicle?.let { askVehicle(it) }
+    }
+
+    override fun onStop() {
+        engine.activityVisible = false
+        engine.removeListener(this)
+        engine.saveState()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        tone?.release()
+        super.onDestroy()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -176,39 +137,7 @@ class MainActivity : Activity(), ObdListener {
         applyLayout(newConfig.screenWidthDp)
     }
 
-    override fun onPause() {
-        super.onPause()
-        saveState()
-    }
-
-    override fun onDestroy() {
-        ui.removeCallbacksAndMessages(null)
-        source?.shutdown()
-        tone?.release()
-        super.onDestroy()
-    }
-
-    private fun loadSettings() {
-        profileIndex = prefs.getInt("profile", 0).coerceIn(0, PROFILES.size - 1)
-        calc.displacementL = PROFILES[profileIndex].displacementL
-        calc.calibration = prefs.getFloat("calibration", 1.0f).toDouble()
-        manualPrice = prefs.getFloat("price", 1.75f).toDouble()
-        autoPrice = prefs.getBoolean("autoPrice", true)
-        apiKey = prefs.getString("apiKey", "") ?: ""
-        tank.tankSizeL = prefs.getFloat("tankSize", 55f).toDouble()
-    }
-
-    private fun saveState() {
-        prefs.edit()
-            .putString("tripState", realTrip.saveState())
-            .putFloat("tankUsed", tank.usedL.toFloat())
-            .putFloat("tankKm", tank.km.toFloat())
-            .putBoolean("tankHasFill", tank.hasFill)
-            .putString("prices", prices.serialize())
-            .apply()
-    }
-
-    // ---------- Permissions ----------
+    // ---------- Permissions and connection ----------
 
     private fun granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
@@ -218,74 +147,35 @@ class MainActivity : Activity(), ObdListener {
             list.add(Manifest.permission.BLUETOOTH_CONNECT)
         }
         if (!granted(Manifest.permission.ACCESS_COARSE_LOCATION)) list.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
+            list.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
         return list
     }
-
-    private fun hasBtPermission() =
-        Build.VERSION.SDK_INT < 31 || granted(Manifest.permission.BLUETOOTH_CONNECT)
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQ_PERMS) return
-        if (hasBtPermission()) startAdapter() else setStatus("Ohne Bluetooth-Berechtigung geht es nicht", false)
-        refreshPrice()
+        connect()
+        engine.refreshPrice()
     }
 
-    // ---------- Data sources ----------
-
-    private fun startSource(s: DataSource) {
-        source?.shutdown()
-        source = s
-        connected = false
-        lastSampleMs = 0L
-        smoothPer100.reset()
-        smoothLph.reset()
-        if (s is DemoSource) demoTrip = TripTracker()
-        updateDemoButton()
-        s.start()
+    /** Starts the background service and the connection; asks for the adapter if none is set. */
+    private fun connect() {
+        if (!engine.hasBtPermission()) {
+            setStatus("Ohne Bluetooth-Berechtigung geht es nicht", false)
+            return
+        }
+        ObdService.start(this)
+        if (engine.start() == Engine.StartResult.NO_DEVICE) pickDevice()
     }
 
-    private fun stopSource() {
-        source?.shutdown()
-        source = null
-        updateDemoButton()
-    }
-
-    private fun btAdapter(): BluetoothAdapter? =
-        (getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
-
-    @SuppressLint("MissingPermission")
-    private fun startAdapter() {
-        if (!hasBtPermission()) {
-            requestPermissions(neededPermissions().toTypedArray(), REQ_PERMS)
-            return
-        }
-        val bt = btAdapter()
-        if (bt == null) {
-            stopSource()
-            setStatus("Dieses Gerät hat kein Bluetooth", false)
-            return
-        }
-        if (!bt.isEnabled) {
-            stopSource()
-            setStatus("Bluetooth ist aus – einschalten und „Adapter“ tippen", false)
-            return
-        }
-        val address = prefs.getString("address", null)
-        if (address == null) {
-            pickDevice()
-            return
-        }
-        startSource(ElmBluetoothSource(bt, address, this))
-    }
-
-    @SuppressLint("MissingPermission")
     private fun pickDevice() {
-        if (!hasBtPermission()) {
+        if (!engine.hasBtPermission()) {
             requestPermissions(neededPermissions().toTypedArray(), REQ_PERMS)
             return
         }
-        val bt = btAdapter() ?: return
+        val bt = (getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter ?: return
         val devices = try {
             bt.bondedDevices?.toList().orEmpty()
         } catch (e: SecurityException) {
@@ -296,32 +186,87 @@ class MainActivity : Activity(), ObdListener {
             startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
             return
         }
-        val names = devices.map { "${it.name ?: "Unbekannt"}  (${it.address})" }.toTypedArray()
+        val names = devices.map {
+            val n = try { it.name } catch (e: SecurityException) { null }
+            "${n ?: "Unbekannt"}  (${it.address})"
+        }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("OBD-Adapter wählen")
             .setItems(names) { _, i ->
-                prefs.edit().putString("address", devices[i].address).apply()
-                startAdapter()
+                engine.setAdapter(devices[i].address)
+                ObdService.start(this)
             }
             .setNegativeButton("Abbrechen", null)
             .show()
     }
 
-    // ---------- ObdListener (called from worker thread) ----------
+    // ---------- EngineListener ----------
 
-    override fun onStatus(text: String, connected: Boolean) {
-        ui.post {
-            this.connected = connected
-            setStatus(text, connected)
+    override fun onLive(state: LiveState) = render(state)
+
+    override fun onStatus(text: String, ok: Boolean) = setStatus(text, ok)
+
+    override fun onTripChanged() = updateTrip()
+
+    override fun onTripFinished(r: TripRecord) {
+        toast("Fahrt gespeichert: ${fmt(r.km)} km, Ø ${r.avgPer100?.let { fmt(it) } ?: "–"} l/100 km, ${fmt(r.cost, 2)} €")
+        updateTrip()
+    }
+
+    override fun onSettingsChanged() {
+        priceText.text = engine.priceLabel()
+        profileText.text = PROFILES[engine.profileIndex].name
+        updateDemoButton()
+    }
+
+    override fun onVehicleUnknown(fingerprint: String) = askVehicle(fingerprint)
+
+    override fun onDtc(r: DtcResult) = showDtcResult(r)
+
+    override fun onLiveValues(values: List<LiveValue>?, error: String?) {
+        val d = liveDialog ?: return
+        d.setMessage(
+            error ?: if (values.isNullOrEmpty()) "Keine Werte." else values.joinToString("\n") { "${it.name}:  ${it.value}" },
+        )
+    }
+
+    override fun onReadiness(r: Readiness?, error: String?) {
+        val d = readinessDialog ?: return
+        if (r == null) {
+            d.setMessage(error ?: "Keine Daten.")
+            return
         }
+        val sb = StringBuilder()
+        sb.append(
+            if (r.ready && !r.milOn) "✓ Alle Prüfungen abgeschlossen – AU per OBD sollte durchgehen.\n\n"
+            else "✗ Noch nicht bereit für die AU.\n\n",
+        )
+        if (r.milOn) sb.append("Motorkontrollleuchte AN (${r.dtcCount} Fehler) – erst Fehler beheben.\n\n")
+        r.items.filter { it.supported }.forEach {
+            sb.append(if (it.complete) "✓ " else "✗ ").append(it.name)
+                .append(if (it.complete) "" else " – noch nicht geprüft").append('\n')
+        }
+        if (r.incomplete.isNotEmpty()) {
+            sb.append(
+                "\nNicht abgeschlossene Prüfungen laufen nach einigen Tagen normaler Fahrt " +
+                    "(Stadt, Landstraße, Leerlauf, Motor ganz warm) von selbst durch.",
+            )
+        }
+        d.setMessage(sb.toString().trimEnd())
     }
 
-    override fun onSample(sample: EngineSample) {
-        ui.post { showSample(sample) }
-    }
-
-    override fun onDtc(result: DtcResult) {
-        ui.post { showDtcResult(result) }
+    override fun onAccel(state: AccelTimer.State, resultS: Double?) {
+        val d = accelDialog ?: return
+        d.setMessage(
+            when (state) {
+                AccelTimer.State.WAIT_STOP -> "Bitte anhalten …"
+                AccelTimer.State.READY -> "Bereit – losfahren, wenn es sicher und erlaubt ist."
+                AccelTimer.State.RUNNING -> "Messung läuft …"
+                AccelTimer.State.DONE -> "0–100 km/h: ${resultS?.let { fmt(it) } ?: "–"} s\n" +
+                    "Bestwert: ${engine.bestAccel()?.let { fmt(it) } ?: "–"} s\n\n" +
+                    "Genauigkeit etwa ±0,3 s (die K-Leitung liefert nur wenige Messpunkte pro Sekunde)."
+            },
+        )
     }
 
     // ---------- Live display ----------
@@ -335,93 +280,60 @@ class MainActivity : Activity(), ObdListener {
         (statusDot.background as? GradientDrawable)?.setColor(if (ok) Theme.GREEN else Theme.AMBER)
     }
 
-    private fun currentPrice(): Double =
-        if (autoPrice) prices.weeklyAverage(PriceHistory.epochDay(System.currentTimeMillis())) ?: manualPrice
-        else manualPrice
-
-    private fun showSample(s: EngineSample) {
-        val now = System.currentTimeMillis()
-        val dt = if (lastSampleMs == 0L) 0.0 else (now - lastSampleMs) / 1000.0
-        lastSampleMs = now
-
+    private fun render(st: LiveState) {
+        val s = st.sample
         speedText.text = s.speedKmh?.let { "${it.toInt()}" } ?: "–"
         rpmText.text = s.rpm?.let { "${it.toInt()}" } ?: "–"
-        coolantText.text = s.coolantC?.let { "${it.toInt()}" } ?: "–"
+        val coolant = s.coolantC
+        coolantText.text = coolant?.let { "${it.toInt()}" } ?: "–"
         coolantText.setTextColor(
             when {
-                s.coolantC == null -> Theme.MUTED
-                s.coolantC >= 105 -> Theme.RED
-                s.coolantC < 70 -> Theme.AMBER
+                coolant == null -> Theme.MUTED
+                coolant >= 105 -> Theme.RED
+                coolant < 70 -> Theme.AMBER
                 else -> Theme.TEXT
             },
         )
-        voltText.text = s.voltage?.let { fmt(it) } ?: "–"
+        val volt = s.voltage
+        val rpm = s.rpm
+        voltText.text = volt?.let { fmt(it) } ?: "–"
         voltText.setTextColor(
             when {
-                s.voltage == null -> Theme.MUTED
-                s.rpm != null && s.rpm > 500 && s.voltage < 13.0 -> Theme.RED
+                volt == null -> Theme.MUTED
+                rpm != null && rpm > 500 && volt < 13.0 -> Theme.RED
                 else -> Theme.TEXT
             },
         )
-        showWarning(Advisor.warning(s))
+        showWarning(st.warning)
+        tipText.text = st.tip ?: ""
+        tipText.visibility = if (st.tip == null) View.INVISIBLE else View.VISIBLE
 
-        val lph = calc.litersPerHour(s)
-        val fuelCut = calc.isFuelCut(s)
-        val tip = Advisor.tip(s, fuelCut)
-        tipText.text = tip ?: ""
-        tipText.visibility = if (tip == null) View.INVISIBLE else View.VISIBLE
-
-        trip.update(now, s.rpm, lph, s.speedKmh, dt, currentPrice())?.let { tripFinished(it) }
-        if (!isDemo && lph != null && dt > 0 && dt <= 10) {
-            tank.add(lph * dt / 3600.0, (s.speedKmh ?: 0.0) * dt / 3600.0)
-        }
-
-        if (lph == null) {
+        val v = st.value
+        if (v == null) {
             bigValue.text = "–"
+            bigValue.setTextColor(Theme.TEXT)
             bigUnit.text = "warte auf Daten"
-            return
-        }
-
-        val per100 = calc.litersPer100km(lph, s.speedKmh)
-        var graphValue = Double.NaN
-        if (per100 != null) {
-            smoothLph.reset()
-            val v = smoothPer100.next(per100)
-            graphValue = v
+        } else if (st.moving) {
             bigValue.text = fmt(v)
             bigValue.setTextColor(Theme.zone(v))
             bigUnit.text = "l/100 km"
             segments.max = 20.0
             segments.moving = true
             segments.value = v
+            segments.invalidate()
             scaleMax.text = "20"
         } else {
-            smoothPer100.reset()
-            val v = smoothLph.next(lph)
             bigValue.text = fmt(v)
             bigValue.setTextColor(Theme.TEXT)
             bigUnit.text = "l/h im Stand"
             segments.max = 4.0
             segments.moving = false
             segments.value = v
+            segments.invalidate()
             scaleMax.text = "4 l/h"
         }
-        if (now - lastGraphMs >= 1000) {
-            graphData.push(graphValue)
-            graph.refresh()
-            lastGraphMs = now
-        }
-
-        if (++samplesSinceSave >= 40) {
-            if (!isDemo) saveState()
-            samplesSinceSave = 0
-        }
+        graph.refresh()
         updateTrip()
-    }
-
-    private fun pill(color: Int) = GradientDrawable().apply {
-        cornerRadius = dp(999).toFloat()
-        setColor(color)
     }
 
     private fun showWarning(a: Advice?) {
@@ -438,7 +350,10 @@ class MainActivity : Activity(), ObdListener {
             Level.INFO -> Pair(Theme.AMBER, Color.argb(31, 251, 191, 36))
         }
         warnText.setTextColor(fg)
-        warnText.background = pill(bg)
+        warnText.background = GradientDrawable().apply {
+            cornerRadius = dp(999).toFloat()
+            setColor(bg)
+        }
         warnText.compoundDrawablesRelative[0]?.setTint(fg)
         if (a.level == Level.ALARM) {
             if (lastAlarm != a.text) tone?.startTone(ToneGenerator.TONE_PROP_BEEP2, 600)
@@ -449,7 +364,7 @@ class MainActivity : Activity(), ObdListener {
     }
 
     private fun updateTrip() {
-        val t = trip
+        val t = engine.trip
         if (t.active) {
             tripAvg.text = t.avgPer100?.let { fmt(it) } ?: "–"
             tripKm.text = fmt(t.km)
@@ -461,97 +376,280 @@ class MainActivity : Activity(), ObdListener {
             tripL.text = "–"
             tripCost.text = "–"
         }
-        val fallback = TripStats.summarize(store.load()).avgPer100 ?: 7.0
-        val range = tank.rangeKm(fallback)
-        val rest = tank.restL
+        val range = engine.rangeKm()
+        val rest = engine.tank.restL
         if (range != null && rest != null) {
             rangeText.text = "~${range.toInt()} km"
             rangeSub.text = " · ${fmt(rest, 0)} l im Tank"
-            fuelBar.fraction = rest / tank.tankSizeL
+            fuelBar.fraction = rest / engine.tank.tankSizeL
         } else {
             rangeText.text = "–"
             rangeSub.text = " nach Volltanken „Tanken“ tippen"
             fuelBar.fraction = 0.0
         }
+        fuelBar.invalidate()
     }
 
-    private fun tripFinished(r: TripRecord) {
-        store.append(r)
-        saveState()
-        toast("Fahrt gespeichert: ${fmt(r.km)} km, Ø ${r.avgPer100?.let { fmt(it) } ?: "–"} l/100 km, ${fmt(r.cost, 2)} €")
+    // ---------- Dialog helpers ----------
+
+    private fun monoText(s: String) = TextView(this).apply {
+        text = s
+        typeface = Typeface.MONOSPACE
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        setPadding(dp(24), dp(12), dp(24), dp(12))
+        setTextIsSelectable(true)
     }
 
-    // ---------- Fuel price ----------
-
-    @SuppressLint("MissingPermission")
-    private fun location(): Pair<Double, Double>? {
-        if (granted(Manifest.permission.ACCESS_COARSE_LOCATION)) {
-            val lm = getSystemService(LOCATION_SERVICE) as? LocationManager
-            val best = lm?.getProviders(true)
-                ?.mapNotNull { p -> try { lm.getLastKnownLocation(p) } catch (e: Exception) { null } }
-                ?.maxByOrNull { it.time }
-            if (best != null) {
-                prefs.edit().putFloat("lat", best.latitude.toFloat()).putFloat("lng", best.longitude.toFloat()).apply()
-                return Pair(best.latitude, best.longitude)
-            }
-        }
-        if (!prefs.contains("lat")) return null
-        return Pair(prefs.getFloat("lat", 0f).toDouble(), prefs.getFloat("lng", 0f).toDouble())
+    private fun share(subject: String, text: String) {
+        val send = Intent(Intent.ACTION_SEND)
+            .setType("text/plain")
+            .putExtra(Intent.EXTRA_SUBJECT, subject)
+            .putExtra(Intent.EXTRA_TEXT, text)
+        startActivity(Intent.createChooser(send, subject))
     }
 
-    private fun refreshPrice() {
-        if (!autoPrice) {
-            updatePriceText()
-            return
+    private fun needConnection(): Boolean {
+        if (engine.connected) return true
+        toast("Nicht verbunden – erst Adapter verbinden (oder Demo starten)")
+        return false
+    }
+
+    /** Dialog whose message is filled in later by the adapter; the extra button sends [r] again. */
+    private fun requestDialog(title: String, r: Request, again: String): AlertDialog {
+        val d = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage("Lese vom Steuergerät …")
+            .setPositiveButton("Schließen", null)
+            .setNegativeButton(again, null)
+            .create()
+        d.show()
+        d.getButton(DialogInterface.BUTTON_NEGATIVE).setOnClickListener {
+            d.setMessage("Lese vom Steuergerät …")
+            engine.request(r)
         }
-        if (apiKey.isBlank()) {
-            priceInfo = "kein Tankerkönig-Schlüssel"
-            updatePriceText()
-            return
-        }
-        val loc = location()
-        if (loc == null) {
-            priceInfo = "kein Standort"
-            updatePriceText()
-            return
-        }
-        val key = apiKey
-        Thread {
-            try {
-                val avg = TankerkoenigClient.fetchE5Average(key, loc.first, loc.second)
-                ui.post {
-                    prices.add(PriceHistory.epochDay(System.currentTimeMillis()), avg)
-                    priceInfo = "heute hier ${fmt(avg, 3)} €"
-                    saveState()
-                    updatePriceText()
+        engine.request(r)
+        return d
+    }
+
+    // ---------- More menu ----------
+
+    private fun showMore() {
+        val items = arrayOf(
+            "Live-Werte (alles, was das Auto liefert)",
+            "AU-/TÜV-Check (Prüfbereitschaft)",
+            "Wartung",
+            "0–100 km/h messen",
+            "Statistik",
+            "Diagnose-Protokoll",
+            "OBD-Adapter wählen",
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Mehr")
+            .setItems(items) { _, i ->
+                when (i) {
+                    0 -> showLiveValues()
+                    1 -> showReadiness()
+                    2 -> showMaintenance()
+                    3 -> showAccel()
+                    4 -> showStats()
+                    5 -> showDiag()
+                    6 -> pickDevice()
                 }
-            } catch (e: Exception) {
-                ui.post {
-                    priceInfo = "Abruf fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}"
-                    updatePriceText()
-                }
             }
-        }.start()
+            .setNegativeButton("Schließen", null)
+            .show()
     }
 
-    private fun updatePriceText() {
-        val today = PriceHistory.epochDay(System.currentTimeMillis())
-        val weekly = prices.weeklyAverage(today)
-        priceText.text = when {
-            !autoPrice -> "E5 ${fmt(manualPrice, 3)} € (manuell)"
-            weekly != null -> "E5 Ø 7 Tage ${fmt(weekly, 3)} €"
-            else -> "E5 ${fmt(manualPrice, 3)} € (manuell)"
+    private fun showLiveValues() {
+        if (!needConnection()) return
+        liveDialog = requestDialog("Live-Werte", Request.LIVE_VALUES, "Aktualisieren").also {
+            it.setOnDismissListener { liveDialog = null }
         }
+    }
+
+    private fun showReadiness() {
+        if (!needConnection()) return
+        readinessDialog = requestDialog("AU-/TÜV-Check", Request.READINESS, "Neu prüfen").also {
+            it.setOnDismissListener { readinessDialog = null }
+        }
+    }
+
+    private fun showAccel() {
+        if (!needConnection()) return
+        val d = AlertDialog.Builder(this)
+            .setTitle("0–100 km/h")
+            .setMessage("Bitte anhalten …")
+            .setPositiveButton("Beenden", null)
+            .create()
+        d.setOnDismissListener {
+            accelDialog = null
+            engine.cancelAccel()
+        }
+        d.show()
+        accelDialog = d
+        engine.startAccel()
+    }
+
+    private fun showDiag() {
+        val lines = engine.diag.snapshot(300)
+        val tv = monoText(if (lines.isEmpty()) "Noch keine Einträge." else lines.joinToString("\n"))
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        val scroll = ScrollView(this).apply { addView(tv) }
+        AlertDialog.Builder(this)
+            .setTitle("Diagnose-Protokoll")
+            .setView(scroll)
+            .setPositiveButton("Schließen", null)
+            .setNeutralButton("Teilen") { _, _ ->
+                val all = engine.diag.snapshot(3000)
+                val version = try {
+                    packageManager.getPackageInfo(packageName, 0).versionName
+                } catch (e: Exception) {
+                    "?"
+                }
+                val head = "OBD2 Board $version · Android ${Build.VERSION.RELEASE} · " +
+                    "${Build.MANUFACTURER} ${Build.MODEL} · Profil ${PROFILES[engine.profileIndex].name}\n\n"
+                share("OBD2 Board Diagnose-Protokoll", head + all.joinToString("\n"))
+            }
+            .setNegativeButton("Leeren") { _, _ -> engine.diag.clear() }
+            .show()
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun askVehicle(fingerprint: String) {
+        if (vehicleDialogShown || isFinishing) return
+        vehicleDialogShown = true
+        val names = PROFILES.map { it.name }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Welches Auto ist das?")
+            .setItems(names) { _, i ->
+                engine.assignVehicle(fingerprint, i)
+                toast("Gemerkt – beim nächsten Mal wird ${PROFILES[i].name} automatisch gewählt")
+            }
+            .setNegativeButton("Später", null)
+            .setOnDismissListener { vehicleDialogShown = false }
+            .show()
+    }
+
+    // ---------- Maintenance ----------
+
+    private fun showMaintenance() {
+        val m = engine.maintenance()
+        val odo = engine.odometer()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+        }
+        box.addView(TextView(this).apply {
+            text = "Kilometerstand jetzt (vom Tacho, danach zählt die App selbst weiter):"
+            setPadding(0, dp(8), 0, 0)
+        })
+        val odoField = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(if (engine.hasOdometer()) odo.toLong().toString() else "")
+            hint = "z. B. 187500"
+        }
+        box.addView(odoField)
+        val rows = m.items.map { item ->
+            box.addView(TextView(this).apply {
+                val rest = if (engine.hasOdometer()) m.remainingKm(item, odo) else null
+                text = "${item.name} – alle ${item.intervalKm} km\n" + when {
+                    rest == null -> "noch nicht erfasst"
+                    rest < 0 -> "überfällig seit ${(-rest).toInt()} km"
+                    else -> "fällig in ${rest.toInt()} km"
+                }
+                setPadding(0, dp(14), 0, 0)
+            })
+            val done = EditText(this).apply {
+                inputType = InputType.TYPE_CLASS_NUMBER
+                hint = "zuletzt bei km"
+                setText(item.lastDoneKm?.toLong()?.toString() ?: "")
+            }
+            val interval = EditText(this).apply {
+                inputType = InputType.TYPE_CLASS_NUMBER
+                hint = "Intervall km"
+                setText(item.intervalKm.toString())
+            }
+            val doneNow = Button(this).apply {
+                text = "Heute erledigt"
+                isAllCaps = false
+                setOnClickListener {
+                    val now = odoField.text.toString().toDoubleOrNull()
+                    if (now == null) toast("Erst den Kilometerstand eintragen") else done.setText(now.toLong().toString())
+                }
+            }
+            box.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(done, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                addView(interval, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                addView(doneNow)
+            })
+            Triple(item, done, interval)
+        }
+        box.addView(TextView(this).apply {
+            text = "Intervalle bitte mit dem Serviceheft abgleichen (vor allem den Zahnriemen)."
+            setTextColor(Theme.MUTED)
+            setPadding(0, dp(12), 0, dp(8))
+        })
+        AlertDialog.Builder(this)
+            .setTitle("Wartung – ${PROFILES[engine.profileIndex].name}")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Speichern") { _, _ ->
+                odoField.text.toString().toDoubleOrNull()?.let { engine.setOdometer(it) }
+                rows.forEach { (item, done, interval) ->
+                    item.lastDoneKm = done.text.toString().toDoubleOrNull()
+                    interval.text.toString().toIntOrNull()?.takeIf { it in 1000..300000 }?.let { item.intervalKm = it }
+                }
+                engine.saveMaintenance(m)
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    // ---------- Statistics ----------
+
+    private fun showStats() {
+        val records = engine.store.load()
+        val months = MonthlyStats.last(records, System.currentTimeMillis())
+        val chart = BarChart(this).apply { bars = months.map { it.label to it.avgPer100 } }
+        val sb = StringBuilder("Monat      km    Liter    Kosten\n")
+        months.forEach {
+            sb.append(String.format(Locale.GERMANY, "%-6s %6.0f %8.1f %8.2f €\n", it.label, it.km, it.liters, it.cost))
+        }
+        val ranking = engine.hourly.ranking()
+        sb.append("\nGünstigste Tankzeit (aus den Preisabrufen der App):\n")
+        if (ranking.size < 3) {
+            sb.append("Noch zu wenige Daten (${engine.hourly.samples()} Abrufe) – kommt mit der Zeit.\n")
+        } else {
+            ranking.take(3).forEach { (h, p) ->
+                sb.append(String.format(Locale.GERMANY, "  %02d–%02d Uhr  Ø %.3f €\n", h, (h + 1) % 24, p))
+            }
+            val (hi, hp) = ranking.last()
+            sb.append(String.format(Locale.GERMANY, "Teuerste Zeit: %02d–%02d Uhr  Ø %.3f €\n", hi, (hi + 1) % 24, hp))
+        }
+        engine.bestAccel()?.let { sb.append("\nBestwert 0–100 km/h: ${fmt(it)} s\n") }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(TextView(this@MainActivity).apply {
+                text = "Ø Verbrauch pro Monat (l/100 km)"
+                setPadding(dp(24), dp(8), dp(24), 0)
+            })
+            addView(chart, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(170)).apply {
+                setMargins(dp(16), dp(8), dp(16), 0)
+            })
+            addView(monoText(sb.toString().trimEnd()))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Statistik")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Schließen", null)
+            .show()
     }
 
     // ---------- Fault codes ----------
 
     private fun showDtc() {
-        val src = source
-        if (src == null || !connected) {
-            toast("Nicht verbunden – erst Adapter verbinden (oder Demo)")
-            return
-        }
+        if (!needConnection()) return
         val d = AlertDialog.Builder(this)
             .setTitle("Fehlerspeicher Motor")
             .setMessage("Lese Fehlerspeicher …")
@@ -564,10 +662,10 @@ class MainActivity : Activity(), ObdListener {
         d.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener { confirmClear() }
         d.getButton(DialogInterface.BUTTON_NEGATIVE).setOnClickListener {
             d.setMessage("Lese Fehlerspeicher …")
-            source?.request(Request.READ_DTC)
+            engine.request(Request.READ_DTC)
         }
         dtcDialog = d
-        src.request(Request.READ_DTC)
+        engine.request(Request.READ_DTC)
     }
 
     private fun confirmClear() {
@@ -581,7 +679,7 @@ class MainActivity : Activity(), ObdListener {
             )
             .setPositiveButton("Löschen") { _, _ ->
                 dtcDialog?.setMessage("Lösche …")
-                source?.request(Request.CLEAR_DTC)
+                engine.request(Request.CLEAR_DTC)
             }
             .setNegativeButton("Abbrechen", null)
             .show()
@@ -612,7 +710,7 @@ class MainActivity : Activity(), ObdListener {
     // ---------- Logbook ----------
 
     private fun showLogbook() {
-        val records = store.load()
+        val records = engine.store.load()
         val now = System.currentTimeMillis()
         val sb = StringBuilder()
         fun line(label: String, s: Summary) {
@@ -628,28 +726,17 @@ class MainActivity : Activity(), ObdListener {
         val df = SimpleDateFormat("dd.MM. HH:mm", Locale.GERMANY)
         if (records.isEmpty()) sb.append("noch keine\n")
         records.takeLast(50).asReversed().forEach { r ->
+            val car = PROFILES.getOrNull(r.vehicle)?.let { "  " + it.name.split(' ').take(2).joinToString(" ") } ?: ""
             sb.append(
                 "${df.format(Date(r.startMs))}  ${fmt(r.km)} km  ${r.durationS / 60} min  " +
-                    "Ø ${r.avgPer100?.let { fmt(it) } ?: "–"}  ${fmt(r.cost, 2)} €\n",
+                    "Ø ${r.avgPer100?.let { fmt(it) } ?: "–"}  ${fmt(r.cost, 2)} €$car\n",
             )
-        }
-        val tv = TextView(this).apply {
-            text = sb.toString()
-            typeface = Typeface.MONOSPACE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setPadding(dp(24), dp(12), dp(24), dp(12))
         }
         AlertDialog.Builder(this)
             .setTitle("Fahrtenbuch")
-            .setView(ScrollView(this).apply { addView(tv) })
+            .setView(ScrollView(this).apply { addView(monoText(sb.toString())) })
             .setPositiveButton("Schließen", null)
-            .setNeutralButton("Als CSV teilen") { _, _ ->
-                val send = Intent(Intent.ACTION_SEND)
-                    .setType("text/plain")
-                    .putExtra(Intent.EXTRA_SUBJECT, "Fahrtenbuch OBD2 Board")
-                    .putExtra(Intent.EXTRA_TEXT, store.csv())
-                startActivity(Intent.createChooser(send, "Fahrtenbuch teilen"))
-            }
+            .setNeutralButton("Als CSV teilen") { _, _ -> share("Fahrtenbuch OBD2 Board", engine.store.csv()) }
             .show()
     }
 
@@ -679,25 +766,20 @@ class MainActivity : Activity(), ObdListener {
                     toast("Ungültige Literzahl")
                     return@setPositiveButton
                 }
-                val appLiters = tank.usedL
-                val suggestion = tank.refuel(liters, calc.calibration)
-                saveState()
-                updateTrip()
-                if (suggestion != null && kotlin.math.abs(suggestion - calc.calibration) >= 0.01) {
+                val appLiters = engine.tank.usedL
+                val suggestion = engine.refuel(liters)
+                if (suggestion != null && kotlin.math.abs(suggestion - engine.calc.calibration) >= 0.01) {
                     AlertDialog.Builder(this)
                         .setTitle("Korrekturfaktor anpassen?")
                         .setMessage(
-                            "Getankt: ${fmt(liters, 2)} l, App hat ${fmt(appLiters, 2)} l berechnet.\n\n" +
-                                "Faktor von ${fmt(calc.calibration, 2)} auf ${fmt(suggestion, 2)} ändern?",
+                            "Getankt: ${fmt(liters, 2)} l, die App hat ${fmt(appLiters, 2)} l berechnet.\n\n" +
+                                "Faktor von ${fmt(engine.calc.calibration, 2)} auf ${fmt(suggestion, 2)} ändern?",
                         )
-                        .setPositiveButton("Übernehmen") { _, _ ->
-                            calc.calibration = suggestion
-                            prefs.edit().putFloat("calibration", suggestion.toFloat()).apply()
-                        }
+                        .setPositiveButton("Übernehmen") { _, _ -> engine.setCalibration(suggestion) }
                         .setNegativeButton("Nein", null)
                         .show()
                 } else {
-                    toast("Tank voll – Reichweite wird ab jetzt berechnet")
+                    toast("Tank voll – die Reichweite wird ab jetzt berechnet")
                 }
             }
             .setNegativeButton("Abbrechen", null)
@@ -720,8 +802,13 @@ class MainActivity : Activity(), ObdListener {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
             box.addView(this)
         }
+        fun check(t: String, on: Boolean) = CheckBox(this).apply {
+            text = t
+            isChecked = on
+            box.addView(this)
+        }
 
-        label("Fahrzeug")
+        label("Fahrzeug (wird nach der ersten Zuordnung automatisch erkannt)")
         val group = RadioGroup(this)
         PROFILES.forEachIndexed { i, p ->
             group.addView(RadioButton(this).apply {
@@ -729,55 +816,53 @@ class MainActivity : Activity(), ObdListener {
                 text = p.name
             })
         }
-        group.check(1000 + profileIndex)
+        group.check(1000 + engine.profileIndex)
         box.addView(group)
 
-        val auto = CheckBox(this).apply {
-            text = "Spritpreis automatisch (E5, Ø 7 Tage, Tankstellen im Umkreis 10 km)"
-            isChecked = autoPrice
-        }
-        box.addView(auto)
+        label("Hintergrund")
+        val autostart = check("Beim Einschalten der OttoScreen automatisch verbinden", engine.autostart)
+        val openOnBoot = check("Dabei auch die App öffnen (braucht „Über anderen Apps einblenden“)", engine.openOnBoot)
+        val overlay = check("Schwebende Verbrauchsanzeige über CarPlay", engine.overlay)
+
+        label("Spritpreis")
+        val auto = check("Automatisch (E5, Ø 7 Tage, Tankstellen im Umkreis von 10 km)", engine.autoPrice)
         label("Tankerkönig-API-Schlüssel (kostenlos auf creativecommons.tankerkoenig.de)")
         val key = EditText(this).apply {
-            setText(apiKey)
+            setText(engine.apiKey)
             setSingleLine(true)
             box.addView(this)
         }
         label("Spritpreis manuell / Ersatz (€/l)")
-        val price = number(String.format(Locale.US, "%.3f", manualPrice))
+        val price = number(String.format(Locale.US, "%.3f", engine.manualPrice))
         label("Tankgröße (l)")
-        val tankSize = number(String.format(Locale.US, "%.0f", tank.tankSizeL))
+        val tankSize = number(String.format(Locale.US, "%.0f", engine.tank.tankSizeL))
         label("Korrekturfaktor Verbrauch")
-        val cal = number(String.format(Locale.US, "%.2f", calc.calibration))
+        val cal = number(String.format(Locale.US, "%.2f", engine.calc.calibration))
 
         AlertDialog.Builder(this)
             .setTitle("Einstellungen")
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Speichern") { _, _ ->
                 fun num(e: EditText) = e.text.toString().replace(',', '.').toDoubleOrNull()
-                profileIndex = (group.checkedRadioButtonId - 1000).coerceIn(0, PROFILES.size - 1)
-                autoPrice = auto.isChecked
-                apiKey = key.text.toString().trim()
-                num(price)?.takeIf { it in 0.5..5.0 }?.let { manualPrice = it }
-                num(tankSize)?.takeIf { it in 20.0..150.0 }?.let { tank.tankSizeL = it }
-                num(cal)?.takeIf { it in 0.5..1.5 }?.let { calc.calibration = it }
-                calc.displacementL = PROFILES[profileIndex].displacementL
-                profileText.text = PROFILES[profileIndex].name
-                prefs.edit()
-                    .putInt("profile", profileIndex)
-                    .putBoolean("autoPrice", autoPrice)
-                    .putString("apiKey", apiKey)
-                    .putFloat("price", manualPrice.toFloat())
-                    .putFloat("tankSize", tank.tankSizeL.toFloat())
-                    .putFloat("calibration", calc.calibration.toFloat())
-                    .apply()
-                updateTrip()
-                refreshPrice()
+                engine.autoPrice = auto.isChecked
+                engine.apiKey = key.text.toString().trim()
+                engine.autostart = autostart.isChecked
+                engine.openOnBoot = openOnBoot.isChecked
+                engine.overlay = overlay.isChecked
+                num(price)?.takeIf { it in 0.5..5.0 }?.let { engine.manualPrice = it }
+                num(tankSize)?.takeIf { it in 20.0..150.0 }?.let { engine.tank.tankSizeL = it }
+                num(cal)?.takeIf { it in 0.5..1.5 }?.let { engine.calc.calibration = it }
+                engine.setProfile(group.checkedRadioButtonId - 1000) // also saves all settings
+                engine.refreshPrice()
+                val needOverlay = engine.overlay || engine.openOnBoot
+                if (needOverlay && !Settings.canDrawOverlays(this)) {
+                    toast("Bitte „Über anderen Apps einblenden“ für OBD2 Board erlauben")
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                }
             }
             .setNegativeButton("Abbrechen", null)
             .show()
     }
-
 
     // ---------- Layout (code only, no XML) ----------
 
@@ -813,9 +898,9 @@ class MainActivity : Activity(), ObdListener {
         setStroke(dp(1), Theme.BORDER)
     }
 
-    private fun card(vertical: Boolean = true, padH: Int = 16, padV: Int = 12, radius: Int = 16) =
+    private fun card(padH: Int = 16, padV: Int = 12, radius: Int = 16) =
         LinearLayout(this).apply {
-            orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            orientation = LinearLayout.VERTICAL
             background = cardBg(radius)
             setPadding(dp(padH), dp(padV), dp(padH), dp(padV))
         }
@@ -858,8 +943,9 @@ class MainActivity : Activity(), ObdListener {
 
     private fun updateDemoButton() {
         val b = demoButton ?: return
-        val label = if (isDemo) "Demo aus" else "Demo"
-        val res = if (isDemo) R.drawable.ic_stop else R.drawable.ic_play
+        val demo = engine.isDemo
+        val label = if (demo) "Demo aus" else "Demo"
+        val res = if (demo) R.drawable.ic_stop else R.drawable.ic_play
         when (b) {
             is Button -> {
                 b.text = label
@@ -871,17 +957,22 @@ class MainActivity : Activity(), ObdListener {
     }
 
     private fun lp(w: Int, h: Int, weight: Float = 0f) = LinearLayout.LayoutParams(w, h, weight)
-    private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
-    private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+    private val match = ViewGroup.LayoutParams.MATCH_PARENT
+    private val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
 
     private fun createViews() {
-        statusDot = View(this).apply { background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Theme.AMBER) } }
+        statusDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Theme.AMBER)
+            }
+        }
         status = text(15f, Color.rgb(180, 186, 198)).apply {
             text = "Starte …"
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        profileText = text(15f, Color.rgb(180, 186, 198)).apply { text = PROFILES[profileIndex].name }
+        profileText = text(15f, Color.rgb(180, 186, 198))
         priceText = text(14f, Theme.TEXT).apply {
             background = GradientDrawable().apply {
                 cornerRadius = dp(999).toFloat()
@@ -890,11 +981,11 @@ class MainActivity : Activity(), ObdListener {
             }
             setPadding(dp(10), dp(4), dp(10), dp(4))
         }
-        bigValue = text(100f, Theme.TEXT, num = true).apply { text = "–" }
+        bigValue = text(96f, Theme.TEXT, num = true).apply { text = "–" }
         bigUnit = text(24f, Theme.MUTED).apply { text = "l/100 km" }
         segments = SegmentBar(this)
         scaleMax = text(12f, Color.rgb(107, 114, 128), num = true).apply { text = "20" }
-        graph = GraphView(this, graphData)
+        graph = GraphView(this, engine.graphData)
         tipText = text(16f, Theme.GREEN).apply {
             setCompoundDrawablesRelative(icon(R.drawable.ic_bulb, Theme.GREEN, 18), null, null, null)
             compoundDrawablePadding = dp(8)
@@ -948,7 +1039,7 @@ class MainActivity : Activity(), ObdListener {
 
     private fun tile(label: String, value: TextView, unit: String) = card(padH = 14, padV = 8, radius = 14).apply {
         addView(caption(label, 11f))
-        addView(valueWithUnit(value, unit), lp(WRAP, WRAP).apply { topMargin = dp(4) })
+        addView(valueWithUnit(value, unit), lp(wrap, wrap).apply { topMargin = dp(4) })
     }
 
     private fun stat(value: TextView, label: String) = LinearLayout(this).apply {
@@ -971,7 +1062,7 @@ class MainActivity : Activity(), ObdListener {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.BOTTOM
         addView(bigValue.detached())
-        addView(bigUnit.detached(), lp(WRAP, WRAP).apply {
+        addView(bigUnit.detached(), lp(wrap, wrap).apply {
             leftMargin = dp(14)
             bottomMargin = dp(10)
         })
@@ -982,7 +1073,7 @@ class MainActivity : Activity(), ObdListener {
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.BOTTOM
-                addView(caption("Diese Fahrt"), lp(0, WRAP, 1f))
+                addView(caption("Diese Fahrt"), lp(0, wrap, 1f))
                 addView(valueWithUnit(tripAvg, "l/100 km Ø", 15f))
             })
         } else {
@@ -990,29 +1081,36 @@ class MainActivity : Activity(), ObdListener {
         }
         addView(LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL
-            if (withAvgColumn) addView(stat(tripAvg, "Ø l/100 km"), lp(0, WRAP, 1f))
-            addView(stat(tripKm, "km"), lp(0, WRAP, 1f))
-            if (!withAvgColumn) addView(stat(tripL, "Liter"), lp(0, WRAP, 1f))
-            addView(stat(tripCost, "Kosten"), lp(0, WRAP, 1f))
-        }, lp(MATCH, WRAP).apply { topMargin = dp(6) })
+            if (withAvgColumn) addView(stat(tripAvg, "Ø l/100 km"), lp(0, wrap, 1f))
+            addView(stat(tripKm, "km"), lp(0, wrap, 1f))
+            if (!withAvgColumn) addView(stat(tripL, "Liter"), lp(0, wrap, 1f))
+            addView(stat(tripCost, "Kosten"), lp(0, wrap, 1f))
+        }, lp(match, wrap).apply { topMargin = dp(6) })
     }
 
     private fun navRow(iconOnly: Boolean) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         val gap = dp(if (iconOnly) 6 else 10)
-        fun add(v: View, weight: Float = 1f, fixedDp: Int = 0) {
-            val p = if (fixedDp > 0) lp(dp(fixedDp), dp(48)) else lp(0, dp(48), weight)
+        fun add(v: View, fixedDp: Int = 0) {
+            val p = if (fixedDp > 0) lp(dp(fixedDp), dp(48)) else lp(0, dp(48), 1f)
             if (childCount > 0) p.leftMargin = gap
             addView(v, p)
         }
         add(navButton(R.drawable.ic_engine, "Fehler", iconOnly) { showDtc() })
         add(navButton(R.drawable.ic_list, "Fahrten", iconOnly) { showLogbook() })
         add(navButton(R.drawable.ic_fuel, "Tanken", iconOnly) { showRefuel() })
-        add(navButton(R.drawable.ic_bt, "Adapter", iconOnly) { pickDevice() })
-        demoButton = navButton(R.drawable.ic_play, "Demo", iconOnly) {
-            if (isDemo) startAdapter() else startSource(DemoSource(this@MainActivity))
+        add(navButton(R.drawable.ic_more, "Mehr", iconOnly) { showMore() })
+        val demo = navButton(R.drawable.ic_play, "Demo", iconOnly) {
+            if (engine.isDemo) {
+                engine.stopSource()
+                connect()
+            } else {
+                engine.startDemo()
+            }
+            updateDemoButton()
         }
-        add(demoButton!!)
+        demoButton = demo
+        add(demo)
         val settings = navButton(R.drawable.ic_settings, "Einstellungen", true) { showSettings() }
         if (iconOnly) add(settings) else add(settings, fixedDp = 64)
     }
@@ -1022,8 +1120,8 @@ class MainActivity : Activity(), ObdListener {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(statusDot.detached(), lp(dp(10), dp(10)).apply { rightMargin = dp(10) })
-            addView(status.detached(), lp(0, WRAP, 1f))
-            addView(profileText.detached(), lp(WRAP, WRAP).apply { rightMargin = dp(10) })
+            addView(status.detached(), lp(0, wrap, 1f))
+            addView(profileText.detached(), lp(wrap, wrap).apply { rightMargin = dp(10) })
             addView(priceText.detached())
         }
 
@@ -1031,27 +1129,27 @@ class MainActivity : Activity(), ObdListener {
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                addView(caption("Momentanverbrauch"), lp(0, WRAP, 1f))
-                addView(warnText.detached(), lp(WRAP, WRAP).apply { leftMargin = dp(12) })
-            }, lp(MATCH, dp(28)))
-            addView(bigRow(), lp(MATCH, WRAP).apply { topMargin = dp(2) })
-            addView(segments.detached(), lp(MATCH, dp(14)).apply { topMargin = dp(6) })
-            addView(scaleRow(), lp(MATCH, WRAP).apply { topMargin = dp(3) })
-            addView(graph.detached(), lp(MATCH, 0, 1f).apply { topMargin = dp(8) })
-            addView(tipText.detached(), lp(MATCH, dp(26)).apply { topMargin = dp(4) })
+                addView(caption("Momentanverbrauch"), lp(0, wrap, 1f))
+                addView(warnText.detached(), lp(wrap, wrap).apply { leftMargin = dp(12) })
+            }, lp(match, dp(28)))
+            addView(bigRow(), lp(match, wrap).apply { topMargin = dp(2) })
+            addView(segments.detached(), lp(match, dp(14)).apply { topMargin = dp(6) })
+            addView(scaleRow(), lp(match, wrap).apply { topMargin = dp(3) })
+            addView(graph.detached(), lp(match, 0, 1f).apply { topMargin = dp(8) })
+            addView(tipText.detached(), lp(match, dp(26)).apply { topMargin = dp(4) })
         }
 
         val tiles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             fun row(a: View, b: View) = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
-                addView(a, lp(0, WRAP, 1f))
-                addView(b, lp(0, WRAP, 1f).apply { leftMargin = dp(10) })
+                addView(a, lp(0, wrap, 1f))
+                addView(b, lp(0, wrap, 1f).apply { leftMargin = dp(10) })
             }
             addView(row(tile("Geschwindigkeit", speedText, "km/h"), tile("Drehzahl", rpmText, "U/min")))
             addView(
                 row(tile("Kühlwasser", coolantText, "°C"), tile("Batterie", voltText, "V")),
-                lp(MATCH, WRAP).apply { topMargin = dp(10) },
+                lp(match, wrap).apply { topMargin = dp(10) },
             )
         }
 
@@ -1059,32 +1157,32 @@ class MainActivity : Activity(), ObdListener {
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.BOTTOM
-                addView(caption("Reichweite"), lp(0, WRAP, 1f))
+                addView(caption("Reichweite"), lp(0, wrap, 1f))
                 addView(rangeText.detached())
-                addView(rangeSub.detached(), lp(WRAP, WRAP).apply { bottomMargin = dp(2) })
+                addView(rangeSub.detached(), lp(wrap, wrap).apply { bottomMargin = dp(2) })
             })
-            addView(fuelBar.detached(), lp(MATCH, dp(8)).apply { topMargin = dp(8) })
+            addView(fuelBar.detached(), lp(match, dp(8)).apply { topMargin = dp(8) })
         }
 
         val right = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(tripCard(withAvgColumn = false))
-            addView(tiles, lp(MATCH, WRAP).apply { topMargin = dp(10) })
-            addView(range, lp(MATCH, WRAP).apply { topMargin = dp(10) })
+            addView(tiles, lp(match, wrap).apply { topMargin = dp(10) })
+            addView(range, lp(match, wrap).apply { topMargin = dp(10) })
         }
 
         val main = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(hero, lp(0, MATCH, 1.55f))
-            addView(right, lp(0, MATCH, 1f).apply { leftMargin = dp(16) })
+            addView(hero, lp(0, match, 1.55f))
+            addView(right, lp(0, match, 1f).apply { leftMargin = dp(16) })
         }
 
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(12))
-            addView(top, lp(MATCH, dp(28)))
-            addView(main, lp(MATCH, 0, 1f).apply { topMargin = dp(10) })
-            addView(navRow(iconOnly = false), lp(MATCH, WRAP).apply { topMargin = dp(10) })
+            addView(top, lp(match, dp(28)))
+            addView(main, lp(match, 0, 1f).apply { topMargin = dp(10) })
+            addView(navRow(iconOnly = false), lp(match, wrap).apply { topMargin = dp(10) })
         }
     }
 
@@ -1094,36 +1192,36 @@ class MainActivity : Activity(), ObdListener {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 addView(statusDot.detached(), lp(dp(8), dp(8)).apply { rightMargin = dp(8) })
-                addView(status.detached(), lp(0, WRAP, 1f))
+                addView(status.detached(), lp(0, wrap, 1f))
             })
-            addView(warnText.detached(), lp(WRAP, WRAP).apply { topMargin = dp(8) })
-            addView(bigRow(), lp(MATCH, WRAP).apply { topMargin = dp(6) })
-            addView(segments.detached(), lp(MATCH, dp(12)).apply { topMargin = dp(6) })
-            addView(tipText.detached(), lp(MATCH, dp(26)).apply { topMargin = dp(6) })
+            addView(warnText.detached(), lp(wrap, wrap).apply { topMargin = dp(8) })
+            addView(bigRow(), lp(match, wrap).apply { topMargin = dp(6) })
+            addView(segments.detached(), lp(match, dp(12)).apply { topMargin = dp(6) })
+            addView(tipText.detached(), lp(match, dp(26)).apply { topMargin = dp(6) })
         }
 
         val tiles = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(tile("Kühlwasser", coolantText, "°C"), lp(0, WRAP, 1f))
-            addView(tile("Batterie", voltText, "V"), lp(0, WRAP, 1f).apply { leftMargin = dp(8) })
+            addView(tile("Kühlwasser", coolantText, "°C"), lp(0, wrap, 1f))
+            addView(tile("Batterie", voltText, "V"), lp(0, wrap, 1f).apply { leftMargin = dp(8) })
         }
 
         // Content scrolls if the window is low; the buttons stay at the bottom.
+        // Graph, range, speed and rpm are not shown here; they keep updating detached.
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(hero)
-            addView(tripCard(withAvgColumn = true), lp(MATCH, WRAP).apply { topMargin = dp(8) })
-            addView(tiles, lp(MATCH, WRAP).apply { topMargin = dp(8) })
+            addView(tripCard(withAvgColumn = true), lp(match, wrap).apply { topMargin = dp(8) })
+            addView(tiles, lp(match, wrap).apply { topMargin = dp(8) })
         }
-        // Graph, range and the other tiles are not shown here; they keep updating detached.
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(10), dp(10), dp(10))
             addView(ScrollView(this@MainActivity).apply {
                 isVerticalScrollBarEnabled = false
                 addView(content)
-            }, lp(MATCH, 0, 1f))
-            addView(navRow(iconOnly = true), lp(MATCH, WRAP).apply { topMargin = dp(8) })
+            }, lp(match, 0, 1f))
+            addView(navRow(iconOnly = true), lp(match, wrap).apply { topMargin = dp(8) })
         }
     }
 }

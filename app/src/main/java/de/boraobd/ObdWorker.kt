@@ -6,16 +6,33 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+
+enum class Request { READ_DTC, CLEAR_DTC }
+
+data class DtcResult(
+    val stored: List<String> = emptyList(),
+    val pending: List<String> = emptyList(),
+    val milOn: Boolean? = null,
+    val cleared: Boolean = false,
+    val error: String? = null,
+)
 
 interface ObdListener {
     fun onStatus(text: String, connected: Boolean)
     fun onSample(sample: EngineSample)
+    fun onDtc(result: DtcResult)
 }
 
 /** Data source: real adapter or demo. Runs in its own thread. */
 abstract class DataSource(name: String) : Thread(name) {
     @Volatile
     var running = true
+    protected val requests = ConcurrentLinkedQueue<Request>()
+
+    fun request(r: Request) {
+        requests.add(r)
+    }
 
     fun shutdown() {
         running = false
@@ -116,6 +133,41 @@ class ElmBluetoothSource(
         return sb.toString()
     }
 
+    private fun isError(raw: String) =
+        raw.contains("UNABLE") || raw.contains("ERROR") || raw.contains("STOPPED") || raw.contains("?")
+
+    private fun readDtc(supported: Set<Int>, cleared: Boolean): DtcResult {
+        val raw03 = command("03", 10000)
+        if (isError(raw03)) return DtcResult(error = "Fehlerspeicher nicht lesbar: ${raw03.trim()}")
+        val stored = Elm.parseDtcReply(raw03, 0x43)
+        val pending = try {
+            Elm.parseDtcReply(command("07", 6000), 0x47)
+        } catch (e: IOException) {
+            emptyList()
+        }
+        val mil = if (Pid.MONITOR_STATUS in supported) {
+            Elm.parsePidReply(command("0101"), Pid.MONITOR_STATUS)?.let { Elm.parseMil(it)?.first }
+        } else null
+        return DtcResult(stored, pending, mil, cleared)
+    }
+
+    private fun handleRequests(supported: Set<Int>) {
+        while (true) {
+            val r = requests.poll() ?: return
+            when (r) {
+                Request.READ_DTC -> listener.onDtc(readDtc(supported, cleared = false))
+                Request.CLEAR_DTC -> {
+                    val raw = command("04", 10000)
+                    if (raw.replace(" ", "").contains("44")) {
+                        listener.onDtc(readDtc(supported, cleared = true))
+                    } else {
+                        listener.onDtc(DtcResult(error = "Löschen abgelehnt (Motor aus, Zündung an?): ${raw.trim()}"))
+                    }
+                }
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun session() {
         listener.onStatus("Verbinde mit Adapter …", false)
@@ -149,9 +201,11 @@ class ElmBluetoothSource(
 
         val values = HashMap<Int, Double>()
         var voltage: Double? = null
+        var mil: Pair<Boolean, Int>? = null
         var cycle = 0
         var failures = 0
         while (running) {
+            handleRequests(supported)
             val pids = ArrayList(fast)
             if (slow.isNotEmpty()) pids.add(slow[cycle % slow.size])
             for (pid in pids) {
@@ -161,12 +215,15 @@ class ElmBluetoothSource(
                 if (v != null) {
                     values[pid] = v
                     failures = 0
-                } else if (raw.contains("UNABLE") || raw.contains("ERROR") || raw.contains("STOPPED")) {
+                } else if (isError(raw)) {
                     failures++
                 }
             }
             if (failures > 6) throw IOException("Verbindung zum Steuergerät verloren")
             if (cycle % 15 == 0) voltage = Elm.parseVoltage(command("ATRV")) ?: voltage
+            if (cycle % 40 == 0 && Pid.MONITOR_STATUS in supported) {
+                Elm.parsePidReply(command("0101"), Pid.MONITOR_STATUS)?.let { mil = Elm.parseMil(it) }
+            }
             cycle++
 
             listener.onSample(
@@ -182,6 +239,8 @@ class ElmBluetoothSource(
                     throttlePct = values[Pid.THROTTLE],
                     coolantC = values[Pid.COOLANT],
                     voltage = voltage,
+                    milOn = mil?.first,
+                    dtcCount = mil?.second,
                 ),
             )
         }
@@ -190,10 +249,21 @@ class ElmBluetoothSource(
 
 /** Demo without car: simulated drive (accelerate, cruise, overrun, idle). */
 class DemoSource(private val listener: ObdListener) : DataSource("obd-demo") {
+    private var demoCodes = listOf("P0171", "P0420")
+
     override fun run() {
-        listener.onStatus("Demo-Modus (simulierte Fahrt)", true)
+        listener.onStatus("Demo-Modus (simulierte Fahrt, wird nicht gespeichert)", true)
         var t = 0.0
         while (running) {
+            while (true) {
+                when (requests.poll() ?: break) {
+                    Request.READ_DTC -> listener.onDtc(DtcResult(demoCodes, emptyList(), demoCodes.isNotEmpty()))
+                    Request.CLEAR_DTC -> {
+                        demoCodes = emptyList()
+                        listener.onDtc(DtcResult(cleared = true, milOn = false))
+                    }
+                }
+            }
             val phase = t % 60
             val speed: Double
             val map: Double
@@ -210,6 +280,7 @@ class DemoSource(private val listener: ObdListener) : DataSource("obd-demo") {
                     rpm = rpm, speedKmh = speed, mapKpa = map, iatC = 28.0,
                     stftPct = 1.5, ltftPct = 2.3, fuelStatus = fuelStatus,
                     coolantC = minOf(90.0, 40 + t), voltage = 14.1,
+                    milOn = demoCodes.isNotEmpty(), dtcCount = demoCodes.size,
                 ),
             )
             try {

@@ -6,6 +6,7 @@ package de.boraobd
  */
 object Pid {
     const val SUPPORTED_01_20 = 0x00
+    const val MONITOR_STATUS = 0x01
     const val FUEL_STATUS = 0x03
     const val COOLANT = 0x05
     const val STFT = 0x06
@@ -55,6 +56,37 @@ object Elm {
         Regex("""(\d{1,2}[.,]\d)\s*V""").find(raw.uppercase())
             ?.groupValues?.get(1)?.replace(',', '.')?.toDoubleOrNull()
 
+    /** PID 0101: (MIL on, number of stored DTCs). */
+    fun parseMil(data: IntArray): Pair<Boolean, Int>? =
+        if (data.isEmpty()) null else Pair(data[0] and 0x80 != 0, data[0] and 0x7F)
+
+    /** "01 71" -> "P0171" */
+    fun decodeDtc(a: Int, b: Int): String =
+        "PCBU"[a shr 6].toString() + ((a shr 4) and 3) + "%X".format(a and 0xF) + "%02X".format(b)
+
+    /**
+     * Reply to mode 03 (stored, prefix 43) or 07 (pending, prefix 47).
+     * K-line: 3 codes per line; CAN: first byte is the count.
+     */
+    fun parseDtcReply(raw: String, responsePrefix: Int = 0x43): List<String> {
+        val prefix = "%02X".format(responsePrefix)
+        val result = LinkedHashSet<String>()
+        for (line in raw.split('\r', '\n')) {
+            val l = line.replace(" ", "").trim().uppercase()
+            if (!l.startsWith(prefix) || !l.all { isHex(it) }) continue
+            var data = l.substring(2)
+            if (data.length % 2 != 0) continue
+            if ((data.length / 2) % 2 == 1) data = data.substring(2)
+            for (i in 0 until data.length / 4) {
+                val a = data.substring(i * 4, i * 4 + 2).toInt(16)
+                val b = data.substring(i * 4 + 2, i * 4 + 4).toInt(16)
+                if (a == 0 && b == 0) continue
+                result.add(decodeDtc(a, b))
+            }
+        }
+        return result.toList()
+    }
+
     /** Converts the data bytes of a PID to a physical value. */
     fun decode(pid: Int, d: IntArray): Double? {
         if (d.isEmpty()) return null
@@ -85,6 +117,8 @@ data class EngineSample(
     val throttlePct: Double? = null,
     val coolantC: Double? = null,
     val voltage: Double? = null,
+    val milOn: Boolean? = null,
+    val dtcCount: Int? = null,
 )
 
 /**

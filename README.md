@@ -3,22 +3,36 @@
 Android-App für die Ottocast OttoScreen AI (läuft auf jedem Android ab 7.0) mit
 einem ELM327-Bluetooth-Adapter (z. B. Ricokey).
 
-## Was sie zeigt
-- Momentanverbrauch groß in **l/100 km** (im Stand in **l/h**), Farbbalken grün/gelb/rot
+## Was sie kann
+- **Momentanverbrauch** groß in l/100 km (im Stand l/h), Farbbalken und Verlauf der letzten 5 Minuten
 - Schubabschaltung wird erkannt (0 l)
-- Durchschnitt, Strecke und Liter seit Reset
-- Geschwindigkeit, Drehzahl, Kühlwassertemperatur, Batteriespannung (rot unter 13 V bei laufendem Motor)
+- **Diese Fahrt:** km, Liter, Ø und **Kosten** in €
+- **Fahrtenbuch:** jede Fahrt wird automatisch gespeichert (Ende = Motor 2 Minuten aus),
+  Auswertung Woche / Monat / gesamt, Export als CSV
+- **Spritpreis automatisch:** E5-Durchschnitt der letzten 7 Tage aus den Tankstellen im Umkreis
+  von 10 km (Daten der Markttransparenzstelle über Tankerkönig, kostenloser API-Schlüssel nötig)
+- **Reichweite** nach dem Volltanken; aus dem Tankbeleg schlägt die App einen Korrekturfaktor vor
+- **Fehlerspeicher** lesen und löschen, mit deutscher Erklärung; Motorkontrollleuchte wird überwacht
+- **Warnungen** (mit Ton): Kühlwasser zu heiß, Batterie lädt nicht, Motor kalt und hohe Drehzahl,
+  Gemisch zu mager/fett (Falschluft, Lambdasonde)
+- **Spartipp:** „früher hochschalten“
+- Geschwindigkeit, Drehzahl, Kühlwassertemperatur, Batteriespannung
+
+## Spritpreis einrichten
+1. Auf https://creativecommons.tankerkoenig.de kostenlos einen API-Schlüssel beantragen.
+2. In der App ⚙ tippen, Schlüssel eintragen, „Spritpreis automatisch“ anhaken.
+3. Die App braucht Internet (WLAN/Hotspot) und den ungefähren Standort. Sie fragt alle 3 Stunden ab
+   und bildet den Durchschnitt der letzten 7 Tage. Ohne Daten nimmt sie den manuellen Preis.
 
 ## Berechnung
 - Mit Luftmassenmesser (PID 0x10): Luftmasse direkt vom Auto.
 - Ohne (z. B. Bora 1.4 16V APE): aus Saugrohrdruck, Drehzahl, Ansauglufttemperatur und Hubraum.
 - Kraftstoff = Luft / 14,7 × Gemischkorrektur (Kurz- + Langzeit-Trim) × Korrekturfaktor.
 
-## Korrekturfaktor einstellen
-1. Volltanken, „Trip ↺“ drücken.
-2. Normal fahren, wieder volltanken.
-3. Faktor neu = Faktor alt × (getankte Liter / Liter in der App).
-4. Mit „−“ / „+“ einstellen.
+## Korrekturfaktor
+1. Volltanken, „Tanken“ tippen, Liter eingeben (setzt den Startpunkt).
+2. Normal fahren, wieder volltanken, „Tanken“ tippen, Liter eingeben.
+3. Die App schlägt den neuen Faktor vor. Von Hand geht es unter ⚙.
 
 ## Erste Schritte
 1. Adapter einstecken, Zündung an.

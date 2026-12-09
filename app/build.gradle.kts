@@ -11,8 +11,8 @@ android {
         applicationId = "de.boraobd"
         minSdk = 24
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.9.0"
+        versionCode = 13
+        versionName = "0.9.1"
     }
 
     // Fixed key in the repo (standard debug password): every build has the same signature,

@@ -272,7 +272,7 @@ class MainActivity : Activity(), EngineListener {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_SCAN) {
-            if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) pickBle()
+            if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) scanAll()
             else toast("Ohne Berechtigung „Geräte in der Nähe“ kann die App keine BLE-Adapter suchen")
             return
         }
@@ -293,23 +293,127 @@ class MainActivity : Activity(), EngineListener {
     }
 
     private fun pickDevice() {
-        val types = AdapterType.entries
         val labels = arrayOf(
-            "Bluetooth (klassisch) – z. B. Ricokey, die meisten ELM327",
-            "WLAN – Adapter mit eigenem WLAN (192.168.0.10)",
-            "Bluetooth LE – z. B. Vgate iCar, Veepeak BLE, OBDLink CX",
+            "Adapter suchen (Bluetooth und Bluetooth LE) – empfohlen",
+            "Aus gekoppelten Geräten wählen",
+            "WLAN-Adapter",
         )
         AlertDialog.Builder(this)
-            .setTitle("Wie ist der Adapter verbunden? (jetzt: ${engine.adapterType.label})")
+            .setTitle("OBD-Adapter (jetzt: ${engine.adapterType.label})")
             .setItems(labels) { _, i ->
-                when (types[i]) {
-                    AdapterType.CLASSIC -> pickClassic()
-                    AdapterType.WIFI -> pickWifi()
-                    AdapterType.BLE -> pickBle()
+                when (i) {
+                    0 -> scanAll()
+                    1 -> pickClassic()
+                    2 -> pickWifi()
                 }
             }
             .setNegativeButton("Abbrechen", null)
             .show()
+    }
+
+    /**
+     * Searches classic Bluetooth and BLE devices itself, so the adapter does not have
+     * to be paired in the system settings (some head units only pair phones there).
+     */
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun scanAll() {
+        val perms = if (Build.VERSION.SDK_INT >= 31) {
+            listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }.filter { !granted(it) }
+        if (perms.isNotEmpty()) {
+            requestPermissions(perms.toTypedArray(), REQ_SCAN)
+            return
+        }
+        val bt = (getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+        if (bt == null || !bt.isEnabled) {
+            toast("Bluetooth ist aus – in den Einstellungen einschalten")
+            return
+        }
+        data class Found(val address: String, val name: String, val ble: Boolean, val bonded: Boolean)
+        val found = ArrayList<Found>()
+        val list = android.widget.ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, ArrayList())
+        fun add(f: Found) {
+            if (found.any { it.address == f.address }) return
+            found.add(f)
+            val kind = when {
+                f.ble -> "Bluetooth LE"
+                f.bonded -> "gekoppelt"
+                else -> "Bluetooth"
+            }
+            list.add("${f.name}   · $kind\n${f.address}")
+        }
+        try {
+            bt.bondedDevices?.forEach { d ->
+                val n = try { d.name } catch (e: SecurityException) { null }
+                add(Found(d.address, n ?: "Unbekannt", d.type == android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE, true))
+            }
+        } catch (_: SecurityException) {
+        }
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: android.content.Context, i: Intent) {
+                if (i.action != android.bluetooth.BluetoothDevice.ACTION_FOUND) return
+                val d: android.bluetooth.BluetoothDevice = (
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        i.getParcelableExtra(android.bluetooth.BluetoothDevice.EXTRA_DEVICE, android.bluetooth.BluetoothDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        i.getParcelableExtra(android.bluetooth.BluetoothDevice.EXTRA_DEVICE)
+                    }
+                    ) ?: return
+                val n = i.getStringExtra(android.bluetooth.BluetoothDevice.EXTRA_NAME)
+                    ?: try { d.name } catch (e: SecurityException) { null }
+                add(Found(d.address, n ?: "Entferntes Gerät (ohne Namen)", d.type == android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE, false))
+            }
+        }
+        val filter = android.content.IntentFilter(android.bluetooth.BluetoothDevice.ACTION_FOUND)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, RECEIVER_EXPORTED) else registerReceiver(receiver, filter)
+        val ble = BleScan(bt) { dev, name -> runOnUiThread { add(Found(dev.address, name, true, false)) } }
+        var stopped = false
+        fun stopAll() {
+            if (stopped) return
+            stopped = true
+            try {
+                unregisterReceiver(receiver)
+            } catch (_: Exception) {
+            }
+            try {
+                bt.cancelDiscovery()
+            } catch (_: SecurityException) {
+            }
+            ble.stop()
+        }
+        val d = AlertDialog.Builder(this)
+            .setTitle("Suche … (Zündung an, Adapter-Licht an)")
+            .setAdapter(list) { _, i ->
+                stopAll()
+                val f = found[i]
+                engine.setAdapter(f.address, if (f.ble) AdapterType.BLE else AdapterType.CLASSIC)
+                ObdService.start(this)
+                toast(
+                    if (f.ble) "Verbinde per Bluetooth LE …"
+                    else "Verbinde … Fragt Android nach einer PIN: 1234 eingeben (sonst 0000 oder 6789).",
+                )
+            }
+            .setNegativeButton("Abbrechen", null)
+            .create()
+        d.setOnDismissListener { stopAll() }
+        d.show()
+        try {
+            bt.startDiscovery()
+        } catch (e: SecurityException) {
+            toast("Suche nicht erlaubt: ${e.message}")
+        }
+        ble.start()
+        root.postDelayed({
+            if (!stopped && d.isShowing) {
+                d.setTitle(
+                    if (found.isEmpty()) "Nichts gefunden – Zündung an? Adapter neu einstecken"
+                    else "Adapter wählen (Tipp: „OBDII“, „V-LINK“ oder ohne Namen)",
+                )
+            }
+        }, 15000)
     }
 
     private fun pickWifi() {
@@ -339,52 +443,6 @@ class MainActivity : Activity(), EngineListener {
             .show()
     }
 
-    private fun pickBle() {
-        val perms = if (Build.VERSION.SDK_INT >= 31) {
-            listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            listOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        }.filter { !granted(it) }
-        if (perms.isNotEmpty()) {
-            requestPermissions(perms.toTypedArray(), REQ_SCAN)
-            return
-        }
-        val bt = (getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
-        if (bt == null || !bt.isEnabled) {
-            toast("Bluetooth ist aus")
-            return
-        }
-        val found = ArrayList<Pair<String, String>>()
-        val adapter = android.widget.ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, ArrayList())
-        lateinit var scan: BleScan
-        val d = AlertDialog.Builder(this)
-            .setTitle("Suche BLE-Adapter … (Zündung an)")
-            .setAdapter(adapter) { _, i ->
-                scan.stop()
-                engine.setAdapter(found[i].first, AdapterType.BLE)
-                ObdService.start(this)
-            }
-            .setNegativeButton("Abbrechen", null)
-            .create()
-        scan = BleScan(bt) { dev, name ->
-            runOnUiThread {
-                found.add(dev.address to name)
-                adapter.add("$name  (${dev.address})")
-            }
-        }
-        d.setOnDismissListener { scan.stop() }
-        d.show()
-        if (!scan.start()) {
-            d.dismiss()
-            toast("BLE-Suche nicht möglich")
-            return
-        }
-        root.postDelayed({
-            scan.stop()
-            if (d.isShowing) d.setTitle(if (found.isEmpty()) "Nichts gefunden – Zündung an?" else "BLE-Adapter wählen")
-        }, 12000)
-    }
-
     private fun pickClassic() {
         if (!engine.hasBtPermission()) {
             requestPermissions(neededPermissions().toTypedArray(), REQ_PERMS)
@@ -397,8 +455,8 @@ class MainActivity : Activity(), EngineListener {
             emptyList()
         }
         if (devices.isEmpty()) {
-            toast("Kein gekoppeltes Gerät. Adapter erst in den Bluetooth-Einstellungen koppeln (PIN 1234 oder 0000).")
-            startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+            toast("Kein gekoppeltes Gerät – die App sucht selbst")
+            scanAll()
             return
         }
         val names = devices.map {
@@ -859,8 +917,8 @@ class MainActivity : Activity(), EngineListener {
                 .setTitle("4/4 · OBD-Adapter")
                 .setMessage(
                     "Adapter in die OBD-Buchse stecken (Fahrerseite unter dem Lenkrad) und Zündung an.\n\n" +
-                        "Klassische Bluetooth-Adapter wie der Ricokey müssen vorher in den Android-Bluetooth-Einstellungen " +
-                        "gekoppelt sein (PIN 1234 oder 0000).",
+                        "Dann „Adapter suchen“ wählen – die App findet und verbindet den Adapter selbst, " +
+                        "Koppeln in den Bluetooth-Einstellungen ist nicht nötig. Fragt Android nach einer PIN: 1234.",
                 )
                 .setPositiveButton("Adapter wählen") { _, _ ->
                     finishSetup()

@@ -55,9 +55,19 @@ class ClassicLink private constructor(private val socket: BluetoothSocket) : Elm
                 adapter.cancelDiscovery()
             } catch (_: SecurityException) {
             }
+            val secure = "SPP sicher" to { device.createRfcommSocketToServiceRecord(SPP_UUID) }
+            val insecure = "SPP unsicher" to { device.createInsecureRfcommSocketToServiceRecord(SPP_UUID) }
+            // Not paired: first try without pairing (many ELM327 clones allow it), then the
+            // secure way, which makes Android ask for the PIN and pair.
+            val bonded = try {
+                device.bondState == BluetoothDevice.BOND_BONDED
+            } catch (_: SecurityException) {
+                true
+            }
+            log.add(if (bonded) "Adapter ist gekoppelt" else "Adapter ist nicht gekoppelt – versuche ohne Koppeln")
             val attempts = listOf<Pair<String, () -> BluetoothSocket>>(
-                "SPP sicher" to { device.createRfcommSocketToServiceRecord(SPP_UUID) },
-                "SPP unsicher" to { device.createInsecureRfcommSocketToServiceRecord(SPP_UUID) },
+                if (bonded) secure else insecure,
+                if (bonded) insecure else secure,
                 "Kanal 1" to {
                     // Fallback for ELM327 clones without a proper SDP record
                     val m = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)

@@ -289,7 +289,7 @@ class MainActivity : Activity(), EngineListener {
             return
         }
         ObdService.start(this)
-        if (engine.start() == Engine.StartResult.NO_DEVICE) pickDevice()
+        if (engine.start() == Engine.StartResult.NO_DEVICE) startSetup()
     }
 
     private fun pickDevice() {
@@ -700,36 +700,184 @@ class MainActivity : Activity(), EngineListener {
     // ---------- More menu ----------
 
     private fun showMore() {
-        val entries = listOf<Pair<String, () -> Unit>>(
-            "Live-Werte (alles, was das Auto liefert)" to { showLiveValues() },
-            "AU-/TÜV-Check (Prüfbereitschaft)" to { showReadiness() },
-            "Wartung, Ölwechsel und HU" to { showMaintenance() },
-            "Fahrzeug-Check (Leerlauf, Thermostat, Batterie, Lambda)" to { showChecks() },
-            "Motorgesundheit über Zeit" to { showHealth() },
-            "Fehler-Historie" to { showDtcHistory() },
-            "Statistik und Budget" to { showStats() },
-            "Meine Strecken" to { showRoutes() },
-            "Verbrauchs-Karte (wo du viel verbrauchst)" to { showHeatmap() },
-            "Aufzeichnungen (Diagramme und Karte)" to { showRecordings() },
-            "Leistungsmessung (0–100, 80–120, Viertelmeile)" to { showPerf() },
-            "Erfolge" to { showAchievements() },
-            "Mini-Fenster (schwebend, z. B. über CarPlay)" to { enterMiniWindow() },
-            "Tankstellen in der Nähe" to { showStations() },
-            "Fahrtenbuch fürs Finanzamt (Export)" to { showTaxLog() },
-            "Datensicherung" to { showBackup() },
-            "OBD-Adapter wählen (Bluetooth, WLAN, BLE)" to { pickDevice() },
-            "Adapter-Check (Klon? Wie schnell?)" to { showAdapterCheck() },
-            "Diagnose-Protokoll" to { showDiag() },
-            "Kacheln anpassen" to {
-                toast("Eine Kachel (z. B. Geschwindigkeit) lange drücken und auswählen, was sie zeigen soll.")
-            },
-            "Nach Updates suchen (installiert: ${Updater.localVersion(this)})" to { checkUpdate(manual = true) },
+        val groups = listOf<Pair<String, List<Pair<String, () -> Unit>>>>(
+            "Auto und Diagnose" to listOf(
+                "Live-Werte (alles, was das Auto liefert)" to { showLiveValues() },
+                "AU-/TÜV-Check (Prüfbereitschaft)" to { showReadiness() },
+                "Fahrzeug-Check (Leerlauf, Thermostat, Batterie, Lambda)" to { showChecks() },
+                "Motorgesundheit über Zeit" to { showHealth() },
+                "Fehler-Historie" to { showDtcHistory() },
+                "Wartung, Ölwechsel und HU" to { showMaintenance() },
+            ),
+            "Fahrten und Auswertung" to listOf(
+                "Statistik und Budget" to { showStats() },
+                "Meine Strecken" to { showRoutes() },
+                "Verbrauchs-Karte (wo du viel verbrauchst)" to { showHeatmap() },
+                "Aufzeichnungen (Diagramme und Karte)" to { showRecordings() },
+                "Fahrtenbuch fürs Finanzamt (Export)" to { showTaxLog() },
+                "Erfolge" to { showAchievements() },
+            ),
+            "Tanken" to listOf(
+                "Tankstellen in der Nähe" to { showStations() },
+                "Vollgetankt eintragen" to { showRefuel() },
+            ),
+            "Anzeige und Extras" to listOf(
+                "Mini-Fenster (schwebend, z. B. über CarPlay)" to { enterMiniWindow() },
+                "Leistungsmessung (0–100, 80–120, Viertelmeile)" to { showPerf() },
+                "Kacheln anpassen" to {
+                    toast("Eine Kachel (z. B. Geschwindigkeit) lange drücken und auswählen, was sie zeigen soll.")
+                },
+            ),
+            "Adapter und System" to listOf(
+                "OBD-Adapter wählen (Bluetooth, WLAN, BLE)" to { pickDevice() },
+                "Adapter-Check (Klon? Wie schnell?)" to { showAdapterCheck() },
+                "Diagnose-Protokoll" to { showDiag() },
+                "Datensicherung" to { showBackup() },
+                "Einrichtung erneut durchgehen" to { startSetup(force = true) },
+                "Nach Updates suchen (installiert: ${Updater.localVersion(this)})" to { checkUpdate(manual = true) },
+            ),
         )
         AlertDialog.Builder(this)
             .setTitle("Mehr")
-            .setItems(entries.map { it.first }.toTypedArray()) { _, i -> entries[i].second() }
+            .setItems(groups.map { "${it.first}  ›" }.toTypedArray()) { _, g ->
+                val items = groups[g].second
+                AlertDialog.Builder(this)
+                    .setTitle(groups[g].first)
+                    .setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }
+                    .setNegativeButton("Zurück") { _, _ -> showMore() }
+                    .show()
+            }
             .setNegativeButton("Schließen", null)
             .show()
+    }
+
+    // ---------- First start: setup step by step ----------
+
+    private fun startSetup(force: Boolean = false) {
+        if (!force && engine.prefs.getBoolean("setupDone", false)) {
+            pickDevice()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Willkommen bei OBD2 Board")
+            .setMessage(
+                "Einmal kurz einrichten (1 Minute):\n\n" +
+                    "1. Fahrzeug\n2. Kilometerstand und HU\n3. Spritpreise (optional)\n4. OBD-Adapter\n\n" +
+                    "Alles lässt sich später unter ⚙ und „Mehr“ ändern.",
+            )
+            .setPositiveButton("Los") { _, _ -> setupVehicle() }
+            .setNegativeButton("Überspringen") { _, _ -> finishSetup() }
+            .setCancelable(false)
+            .show()
+    }
+
+    private fun setupVehicle() {
+        var chosen = engine.profileIndex
+        AlertDialog.Builder(this)
+            .setTitle("1/4 · Welches Auto?")
+            .setSingleChoiceItems(PROFILES.map { it.name }.toTypedArray(), chosen) { _, i -> chosen = i }
+            .setPositiveButton("Weiter") { _, _ ->
+                engine.setProfile(chosen)
+                setupOdometer()
+            }
+            .setCancelable(false)
+            .show()
+    }
+
+    private fun setupOdometer() {
+        val odo = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            hint = "Kilometerstand, z. B. 187500"
+            if (engine.hasOdometer()) setText(engine.odometer().toLong().toString())
+        }
+        val hu = EditText(this).apply {
+            hint = "HU fällig, z. B. 05/2027"
+            setText(engine.huText())
+            setSingleLine(true)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+            addView(TextView(this@MainActivity).apply {
+                text = "Für Wartung, Ölwechsel und das Fahrtenbuch. Danach zählt die App selbst weiter. Beides kann leer bleiben."
+            })
+            addView(odo)
+            addView(hu)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("2/4 · Kilometerstand und HU")
+            .setView(box)
+            .setPositiveButton("Weiter") { _, _ ->
+                odo.text.toString().toDoubleOrNull()?.let { engine.setOdometer(it) }
+                hu.text.toString().takeIf { Hu.parse(it) != null }?.let { engine.setHu(it) }
+                setupPrice()
+            }
+            .setCancelable(false)
+            .show()
+    }
+
+    private fun setupPrice() {
+        val key = EditText(this).apply {
+            hint = "Tankerkönig-API-Schlüssel"
+            setText(engine.apiKey)
+            setSingleLine(true)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+            addView(TextView(this@MainActivity).apply {
+                text = "Mit einem kostenlosen Schlüssel von Tankerkönig holt die App die E5-Preise in der Nähe " +
+                    "(Durchschnitt, günstigste Tankstelle, Preisalarm, Tank-Assistent). Ohne Schlüssel gilt ein fester Preis."
+            })
+            addView(key)
+        }
+        val d = AlertDialog.Builder(this)
+            .setTitle("3/4 · Spritpreise (optional)")
+            .setView(box)
+            .setPositiveButton("Weiter", null)
+            .setNeutralButton("Schlüssel beantragen", null)
+            .setCancelable(false)
+            .create()
+        d.show()
+        d.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://creativecommons.tankerkoenig.de")))
+            } catch (e: Exception) {
+                toast("Kein Browser gefunden")
+            }
+        }
+        d.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val k = key.text.toString().trim()
+            if (k.isNotEmpty()) {
+                engine.apiKey = k
+                engine.autoPrice = true
+                engine.saveSettings()
+                engine.refreshPrice()
+            }
+            d.dismiss()
+            AlertDialog.Builder(this)
+                .setTitle("4/4 · OBD-Adapter")
+                .setMessage(
+                    "Adapter in die OBD-Buchse stecken (Fahrerseite unter dem Lenkrad) und Zündung an.\n\n" +
+                        "Klassische Bluetooth-Adapter wie der Ricokey müssen vorher in den Android-Bluetooth-Einstellungen " +
+                        "gekoppelt sein (PIN 1234 oder 0000).",
+                )
+                .setPositiveButton("Adapter wählen") { _, _ ->
+                    finishSetup()
+                    pickDevice()
+                }
+                .setNegativeButton("Erst Demo ansehen") { _, _ ->
+                    finishSetup()
+                    engine.startDemo()
+                    updateDemoButton()
+                }
+                .setCancelable(false)
+                .show()
+        }
+    }
+
+    private fun finishSetup() {
+        engine.prefs.edit().putBoolean("setupDone", true).apply()
     }
 
     private fun showLiveValues() {

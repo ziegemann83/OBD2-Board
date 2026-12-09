@@ -22,20 +22,20 @@ jobs:
       - name: Tests und APK
         run: ./gradlew --no-daemon testReleaseUnitTest assembleRelease
       - name: APK umbenennen
-        run: cp app/build/outputs/apk/release/app-release.apk bora-obd.apk
+        run: cp app/build/outputs/apk/release/app-release.apk obd2-board.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: bora-obd-apk
-          path: bora-obd.apk
+          name: obd2-board-apk
+          path: obd2-board.apk
       - name: Entwicklungsstand als Vorabversion "latest"
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: Bora OBD (Entwicklungsstand)
+          name: OBD2 Board (Entwicklungsstand)
           body: Automatisch gebaut aus dem neuesten Stand von main. Für den Alltag die neueste Version (v…) nehmen.
           prerelease: true
-          files: bora-obd.apk
+          files: obd2-board.apk
       - name: Neue Versionsnummer?
         id: version
         if: github.ref == 'refs/heads/main'
@@ -51,7 +51,7 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: Bora OBD ${{ steps.version.outputs.tag }}
+          name: OBD2 Board ${{ steps.version.outputs.tag }}
           body_path: RELEASE_NOTES.md
           make_latest: true
-          files: bora-obd.apk
+          files: obd2-board.apk

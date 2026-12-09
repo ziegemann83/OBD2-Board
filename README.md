@@ -1,4 +1,4 @@
-# Bora OBD – Momentanverbrauch
+# OBD2 Board – Momentanverbrauch
 
 Android-App für die Ottocast OttoScreen AI (läuft auf jedem Android ab 7.0) mit
 einem ELM327-Bluetooth-Adapter (z. B. Ricokey).
@@ -42,4 +42,4 @@ einem ELM327-Bluetooth-Adapter (z. B. Ricokey).
 
 ## APK
 Jeder Push auf `main` baut die APK per GitHub Actions und legt sie unter
-Releases → „latest“ als `bora-obd.apk` ab.
+Releases → neueste Version (v…) als `obd2-board.apk` ab.

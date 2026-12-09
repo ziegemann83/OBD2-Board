@@ -1,19 +1,13 @@
-## Bora OBD 0.3.0
+## OBD2 Board 0.3.1
 
-Erste Version für die OttoScreen AI mit dem neuen Design.
+Die App heißt jetzt **OBD2 Board** (vorher „Bora OBD“). Funktionen und Design sind unverändert.
 
-**Installation:** `bora-obd.apk` unten herunterladen und öffnen (einmal „Installation aus unbekannten
-Quellen“ erlauben). Wer eine Testversion von vorher installiert hat: diese einmal deinstallieren –
-ab dieser Version lassen sich Updates direkt darüber installieren, Fahrtenbuch und Einstellungen bleiben.
-
-### Neu
-- Neues Design im Stil eines Kombiinstruments: Karten, Segmentskala mit Farbzonen, Verlaufskurve,
-  Kacheln für Geschwindigkeit, Drehzahl, Kühlwasser und Batterie, Tankbalken, Tasten mit Symbolen
-- **Splitscreen neben CarPlay:** Ist das Fenster schmaler als 760 dp, schaltet die App auf eine
-  kompakte Ansicht um (Verbrauch, Warnung, Spartipp, Fahrt, Kühlwasser, Batterie, Symbol-Tasten)
+**Installation:** `obd2-board.apk` unten herunterladen und öffnen. Version 0.3.0 wird dabei einfach
+aktualisiert – Fahrtenbuch und Einstellungen bleiben erhalten.
 
 ### Funktionen
-- Momentanverbrauch (l/100 km, im Stand l/h) mit Schubabschaltung
+- Momentanverbrauch (l/100 km, im Stand l/h) mit Segmentskala, Farbzonen und Verlaufskurve
+- Splitscreen neben CarPlay: kompakte Ansicht unter 760 dp Breite
 - Diese Fahrt: km, Liter, Ø, Kosten
 - Automatisches Fahrtenbuch mit Woche / Monat / Gesamt und CSV-Export
 - Spritpreis automatisch: E5-Durchschnitt der letzten 7 Tage (Tankerkönig-Schlüssel nötig)

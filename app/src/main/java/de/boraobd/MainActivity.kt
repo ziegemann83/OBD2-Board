@@ -646,7 +646,7 @@ class MainActivity : Activity(), ObdListener {
             .setNeutralButton("Als CSV teilen") { _, _ ->
                 val send = Intent(Intent.ACTION_SEND)
                     .setType("text/plain")
-                    .putExtra(Intent.EXTRA_SUBJECT, "Fahrtenbuch Bora OBD")
+                    .putExtra(Intent.EXTRA_SUBJECT, "Fahrtenbuch OBD2 Board")
                     .putExtra(Intent.EXTRA_TEXT, store.csv())
                 startActivity(Intent.createChooser(send, "Fahrtenbuch teilen"))
             }

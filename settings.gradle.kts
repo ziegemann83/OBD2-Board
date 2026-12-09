@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "bora-obd"
+rootProject.name = "obd2-board"
 include(":app")

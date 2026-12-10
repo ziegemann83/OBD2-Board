@@ -1256,7 +1256,9 @@ class MainActivity : Activity(), EngineListener {
                         uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                     )
                     engine.setBackupFolder(uri)
-                    toast(engine.autoBackup(force = true)?.let { "Sicherung fehlgeschlagen: $it" } ?: "Automatische Sicherung eingerichtet – erste Sicherung gespeichert")
+                    engine.autoBackup(force = true) { err ->
+                        toast(err?.let { "Sicherung fehlgeschlagen: $it" } ?: "Automatische Sicherung eingerichtet – erste Sicherung gespeichert")
+                    }
                 }
                 REQ_BACKUP_SAVE -> {
                     contentResolver.openOutputStream(uri, "wt")!!.use { it.write(engine.exportBackup().toByteArray()) }
@@ -1797,7 +1799,7 @@ class MainActivity : Activity(), EngineListener {
                         .setItems(arrayOf("Anderen Ordner wählen", "Jetzt sichern", "Diagnose-Protokoll jetzt speichern", "Ausschalten")) { _, i ->
                             when (i) {
                                 0 -> chooseBackupFolder()
-                                1 -> toast(engine.autoBackup(force = true)?.let { "Fehlgeschlagen: $it" } ?: "Gesichert")
+                                1 -> engine.autoBackup(force = true) { err -> toast(err?.let { "Fehlgeschlagen: $it" } ?: "Gesichert") }
                                 2 -> saveDiagToFolder()
                                 3 -> {
                                     engine.setBackupFolder(null)

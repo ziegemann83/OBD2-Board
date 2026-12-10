@@ -49,6 +49,13 @@ abstract class DataSource(name: String) : Thread(name) {
         running = false
         interrupt()
     }
+
+    /** Last time the worker talked to the adapter (for the watchdog). */
+    @Volatile
+    var lastActivityMs = System.currentTimeMillis()
+
+    /** Drops a stuck connection, so the worker reconnects. */
+    open fun kick(reason: String) {}
 }
 
 /** ELM327 over any link (classic Bluetooth, WLAN or Bluetooth LE). */
@@ -103,11 +110,19 @@ class ElmSource(
         throw IOException("Motorsteuergerät antwortet nicht – Zündung an (besser Motor laufen lassen)?")
     }
 
+    @Volatile
     private var socket: ElmLink? = null
+
+    override fun kick(reason: String) {
+        log.add("Wächter: $reason – Verbindung wird neu aufgebaut")
+        // Closing the link from here also unblocks a write or connect that never returns
+        closeSocket()
+    }
 
     override fun run() {
         log.add("Start, Adapter $describe")
         while (running) {
+            lastActivityMs = System.currentTimeMillis()
             try {
                 session()
             } catch (e: InterruptedException) {
@@ -139,6 +154,7 @@ class ElmSource(
 
     private fun command(cmd: String, timeoutMs: Long = 4000): String {
         val s = socket ?: throw IOException("Nicht verbunden")
+        lastActivityMs = System.currentTimeMillis()
         val input = s.inputStream
         val output = s.outputStream
         while (input.available() > 0) input.read()
@@ -162,6 +178,7 @@ class ElmSource(
             }
         }
         log.add("← $sb")
+        lastActivityMs = System.currentTimeMillis()
         return sb.toString()
     }
 

@@ -295,6 +295,11 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         override fun run() {
             if (!isDemo) {
                 val now = System.currentTimeMillis()
+                // Watchdog: a worker that has not talked to the adapter for a minute is stuck
+                source?.takeIf { it.running && now - it.lastActivityMs > 60_000 }?.let {
+                    it.lastActivityMs = now
+                    it.kick("seit über 60 s keine Antwort vom Adapter")
+                }
                 // Ignition off ends a trip much sooner than an engine merely switched off
                 val timeout = when {
                     powerLostMs != null -> 15_000L
@@ -353,6 +358,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         realTrip.vehicle = profileIndex
         diag.attach(File(ctx.filesDir, "diagnose.log"))
         diag.add("App gestartet")
+        installCrashLogger()
+        startHangMonitor()
         realTrip.checkTimeout(System.currentTimeMillis())?.let {
             // The OttoScreen lost power before the trip could end: finish it now, with
             // the counters saved during the drive, once the engine is fully set up.
@@ -933,6 +940,51 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         ghostBestPer100 = null
     }
 
+    /** Writes crashes into the diagnostic log (it survives the restart), then lets Android handle them. */
+    private fun installCrashLogger() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try {
+                diag.add("ABSTURZ in ${t.name}: $e")
+                e.stackTrace.take(15).forEach { diag.add("    bei $it") }
+                e.cause?.let { diag.add("    Ursache: $it") }
+                diag.flush()
+            } catch (_: Throwable) {
+            }
+            previous?.uncaughtException(t, e)
+        }
+    }
+
+    /**
+     * Notices when the screen freezes: pings the main thread every second. If it does not
+     * answer for 4 s, the diagnostic log gets where it is stuck, and later how long it took.
+     */
+    private fun startHangMonitor() {
+        val pong = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+        Thread({
+            var hangingSince = 0L
+            while (true) {
+                main.post { pong.set(System.currentTimeMillis()) }
+                try {
+                    Thread.sleep(1000)
+                } catch (e: InterruptedException) {
+                    return@Thread
+                }
+                val now = System.currentTimeMillis()
+                val lag = now - pong.get()
+                if (lag > 4000 && hangingSince == 0L) {
+                    hangingSince = pong.get()
+                    diag.add("Oberfläche hängt seit ${lag / 1000} s, gerade bei:")
+                    Looper.getMainLooper().thread.stackTrace.take(15).forEach { diag.add("    bei $it") }
+                    diag.flush()
+                } else if (lag < 1500 && hangingSince != 0L) {
+                    diag.add("Oberfläche wieder frei nach ${(now - hangingSince) / 1000} s")
+                    hangingSince = 0L
+                }
+            }
+        }, "hang-monitor").apply { isDaemon = true }.start()
+    }
+
     /** Counters of the running trip that a power loss would otherwise wipe out. */
     private fun tripExtras(): String = listOf(
         thermostat.maxCoolant?.toString() ?: "", ltftSum, ltftN, stftSum, stftN, eco.serialize(),
@@ -1223,7 +1275,6 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
 
     fun setBackupFolder(uri: Uri?) {
         prefs.edit().apply { if (uri == null) remove("backupTree") else putString("backupTree", uri.toString()) }.apply()
-        if (uri != null) autoBackup(force = true)
     }
 
     /** Creates a file in the chosen folder (e.g. Google Drive) and lets [write] fill it. */
@@ -1291,21 +1342,32 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         }.start()
     }
 
-    /** Writes a backup into the chosen folder, at most once a day. Returns an error text. */
-    fun autoBackup(force: Boolean = false): String? {
-        backupFolder() ?: return null
-        val today = PriceHistory.epochDay(System.currentTimeMillis())
-        if (!force && prefs.getLong("backupDay", -1) == today) return null
-        return try {
-            val name = "obd2-board-sicherung-" + java.text.SimpleDateFormat("yyyy-MM-dd", Locale.GERMANY).format(java.util.Date()) + ".json"
-            writeToFolder(name, "application/json") { it.write(exportBackup().toByteArray()) }
-            prefs.edit().putLong("backupDay", today).putLong("backupLastMs", System.currentTimeMillis()).apply()
-            diag.add("Automatische Sicherung: $name")
-            null
-        } catch (e: Exception) {
-            diag.add("Automatische Sicherung fehlgeschlagen: ${e.message}")
-            e.message ?: e.javaClass.simpleName
+    /**
+     * Writes a backup into the chosen folder, at most once a day. Runs in the background:
+     * writing to Google Drive can take seconds and must not freeze the screen.
+     * [done] gets the error text (null = ok) on the main thread.
+     */
+    fun autoBackup(force: Boolean = false, done: ((String?) -> Unit)? = null) {
+        if (backupFolder() == null) {
+            done?.invoke("Kein Ordner gewählt")
+            return
         }
+        val today = PriceHistory.epochDay(System.currentTimeMillis())
+        if (!force && prefs.getLong("backupDay", -1) == today) return
+        val content = exportBackup()
+        Thread {
+            val error = try {
+                val name = "obd2-board-sicherung-" + java.text.SimpleDateFormat("yyyy-MM-dd", Locale.GERMANY).format(java.util.Date()) + ".json"
+                writeToFolder(name, "application/json") { it.write(content.toByteArray()) }
+                prefs.edit().putLong("backupDay", today).putLong("backupLastMs", System.currentTimeMillis()).apply()
+                diag.add("Automatische Sicherung: $name")
+                null
+            } catch (e: Exception) {
+                diag.add("Automatische Sicherung fehlgeschlagen: ${e.message}")
+                e.message ?: e.javaClass.simpleName
+            }
+            done?.let { cb -> main.post { cb(error) } }
+        }.start()
     }
 
     private var fallbackCache: Pair<Long, Double>? = null

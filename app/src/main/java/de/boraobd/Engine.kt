@@ -142,12 +142,27 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     private var assistDone = false
     private var greetDone = false
     private var lastDtcCount = -1
+    /** Last successful reading of the fault memory (this app session). */
+    var lastDtc: DtcResult? = null
+        private set
     private var ghost: GhostCurve? = null
     private var ghostChecked = false
     private var ghostBestPer100: Double? = null
     var dtcHistory = DtcHistory.deserialize(prefs.getString("dtcHistory", null))
         private set
     private var ecoBase = EcoBaseline.deserialize(prefs.getString("ecoBase0", null))
+    /** Fuel correction per load range, kept per vehicle across trips. */
+    var mixture = MixtureMap.deserialize(prefs.getString("mixture0", null))
+        private set
+    private val coolantCheck = CoolantSensorCheck()
+
+    fun resetMixture() {
+        mixture.reset()
+        prefs.edit().putString("mixture$profileIndex", mixture.serialize()).apply()
+    }
+
+    /** Result of the coolant sensor/thermostat check of the last real trip. */
+    fun coolantFinding(): String? = prefs.getString("checkG62$profileIndex", null)
     val metaFile = File(ctx.filesDir, "fahrten_details.csv")
 
     /** Summary of the last finished drive (for the dialog). */
@@ -269,6 +284,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         adapterType = AdapterType.entries.getOrElse(prefs.getInt("adapterType", 0)) { AdapterType.CLASSIC }
         wifiHost = prefs.getString("wifiHost", WifiLink.DEFAULT) ?: WifiLink.DEFAULT
         ecoBase = EcoBaseline.deserialize(prefs.getString("ecoBase$profileIndex", null))
+        mixture = MixtureMap.deserialize(prefs.getString("mixture$profileIndex", null))
         tank.tankSizeL = prefs.getFloat("tankSize", 55f).toDouble()
         tank.usedL = prefs.getFloat("tankUsed", 0f).toDouble()
         tank.km = prefs.getFloat("tankKm", 0f).toDouble()
@@ -337,9 +353,11 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     }
 
     fun setProfile(index: Int) {
-        prefs.edit().putString("ecoBase$profileIndex", ecoBase.serialize()).apply()
+        prefs.edit().putString("ecoBase$profileIndex", ecoBase.serialize())
+            .putString("mixture$profileIndex", mixture.serialize()).apply()
         profileIndex = index.coerceIn(0, PROFILES.size - 1)
         ecoBase = EcoBaseline.deserialize(prefs.getString("ecoBase$profileIndex", null))
+        mixture = MixtureMap.deserialize(prefs.getString("mixture$profileIndex", null))
         realTrip.vehicle = profileIndex
         saveSettings()
     }
@@ -348,6 +366,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         prefs.edit()
             .putString("tripState", realTrip.saveState())
             .putString("tripExtras", tripExtras())
+            .putString("mixture$profileIndex", mixture.serialize())
             .putFloat("tankUsed", tank.usedL.toFloat())
             .putFloat("tankKm", tank.km.toFloat())
             .putBoolean("tankHasFill", tank.hasFill)
@@ -616,6 +635,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
 
     override fun onDtc(result: DtcResult) {
         main.post {
+            if (result.error == null) lastDtc = result
             if (result.error == null && !isDemo) {
                 val codes = result.stored + result.pending
                 val fresh = dtcHistory.record(codes, System.currentTimeMillis(), odometer(), result.freeze)
@@ -696,6 +716,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             battery.update(dt, s.rpm, s.voltage)
             eco.update(dt, s.rpm, s.speedKmh, s.coolantC)
             idle.update(s.rpm, s.speedKmh, s.coolantC)
+            mixture.add(dt, s.rpm, s.speedKmh, s.mapKpa, s.throttlePct, s.stftPct, s.ltftPct, s.fuelStatus, s.coolantC)
+            if (trip.active) coolantCheck.update(dt, s.coolantC, s.iatC, s.speedKmh)
             if ((s.coolantC ?: 0.0) >= 80 && s.fuelStatus == 2) {
                 s.ltftPct?.let { ltftSum += it; ltftN++ }
                 s.stftPct?.let { stftSum += it; stftN++ }
@@ -878,6 +900,11 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             healthFile().appendText(health.toCsv() + "\n")
         }
         idle.verdict()?.let { prefs.edit().putString("checkIdle$profileIndex", it).apply() }
+        coolantCheck.finding()?.let { f ->
+            prefs.edit().putString("checkG62$profileIndex", f.text()).apply()
+            if (f.severity == Severity.WARN) diag.add("Temperatur-Check: ${f.title}")
+        }
+        coolantCheck.reset()
         // Details for the logbook
         val meta = TripMeta(
             r.startMs,

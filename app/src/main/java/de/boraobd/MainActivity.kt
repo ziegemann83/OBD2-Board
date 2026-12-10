@@ -766,6 +766,7 @@ class MainActivity : Activity(), EngineListener {
             "Auto und Diagnose" to listOf(
                 "Live-Werte (alles, was das Auto liefert)" to { showLiveValues() },
                 "AU-/TÜV-Check (Prüfbereitschaft)" to { showReadiness() },
+                "Ursachen-Diagnose (Gemisch, Temperaturgeber, Fehler)" to { showCauses() },
                 "Fahrzeug-Check (Leerlauf, Thermostat, Batterie, Lambda)" to { showChecks() },
                 "Motorgesundheit über Zeit" to { showHealth() },
                 "Fehler-Historie" to { showDtcHistory() },
@@ -1532,11 +1533,11 @@ class MainActivity : Activity(), EngineListener {
                 sb.append("Keine gespeicherten Fehler.\n")
             } else {
                 sb.append("Gespeicherte Fehler:\n")
-                r.stored.forEach { sb.append("• $it – ${DtcInfo.describe(it)}\n") }
+                r.stored.forEach { sb.append("• $it – ${DtcInfo.describe(it)}\n").append(explainCode(it, r.freeze)) }
             }
             if (r.pending.isNotEmpty()) {
                 sb.append("\nSporadisch / noch nicht bestätigt:\n")
-                r.pending.forEach { sb.append("• $it – ${DtcInfo.describe(it)}\n") }
+                r.pending.forEach { sb.append("• $it – ${DtcInfo.describe(it)}\n").append(explainCode(it, r.freeze)) }
             }
             r.freeze?.let { f ->
                 sb.append("\nFreeze Frame – so lief der Motor, als ${f.dtc ?: "der Fehler"} gespeichert wurde:\n")
@@ -2096,6 +2097,74 @@ class MainActivity : Activity(), EngineListener {
                 toast("Gespeichert")
             }
             .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    // ---------- Cause-finding diagnosis ----------
+
+    private fun coolantFindingObj(): Finding? = engine.coolantFinding()?.let { t ->
+        val sev = when {
+            t.startsWith("⚠") -> Severity.WARN
+            t.startsWith("✓") -> Severity.OK
+            else -> Severity.HINT
+        }
+        Finding(sev, t.lineSequence().first().drop(2), "")
+    }
+
+    private fun explainCode(code: String, freeze: FreezeFrame?): String =
+        DtcKnowledge.explain(code, freeze, engine.mixture.finding(), coolantFindingObj())
+
+    private fun showCauses() {
+        val m = engine.mixture
+        val sb = StringBuilder()
+        sb.append("GEMISCH NACH LASTBEREICH\n")
+        sb.append("Wie viel Kraftstoff das Steuergerät bei warmem Motor zugibt (+) oder wegnimmt (−):\n")
+        LoadZone.entries.forEach { z ->
+            val v = m.value(z)
+            val mins = (m.seconds[z.ordinal] / 60).toInt()
+            sb.append("  ${z.label}: ")
+            sb.append(v?.let { String.format(Locale.GERMANY, "%+.1f %%", it) } ?: "noch zu wenig Daten")
+            sb.append("  ($mins min gemessen)\n")
+        }
+        sb.append("  Normal ist etwa −8 bis +8 %.\n\n")
+        sb.append(
+            m.finding()?.text()
+                ?: "Noch nicht genug Daten. Nötig sind mit warmem Motor etwa 2 Minuten Leerlauf und 3 Minuten normale Fahrt. " +
+                "Liefert der Bora keine Langzeit-Korrektur, bleibt dieser Teil leer.",
+        )
+        sb.append("\n\nTEMPERATURGEBER (G62) UND THERMOSTAT\n")
+        sb.append(engine.coolantFinding() ?: "Wird nach der nächsten Fahrt mit mindestens 10 Minuten Strecke ausgewertet.")
+        sb.append("\n\nFEHLERSPEICHER\n")
+        val dtc = engine.lastDtc
+        val codes = dtc?.let { it.stored + it.pending }
+            ?: engine.dtcHistory.entries.filter { System.currentTimeMillis() - it.lastMs < 30L * 86_400_000 }.map { it.code }
+        if (dtc == null) sb.append("(Noch nicht ausgelesen seit dem Start. Unten auf „Fehler“ tippen für den aktuellen Stand.)\n")
+        if (codes.isEmpty()) {
+            sb.append("Keine Fehler gespeichert.")
+        } else {
+            codes.distinct().forEach { c ->
+                sb.append("• $c – ${DtcInfo.describe(c)}\n").append(explainCode(c, dtc?.freeze)).append("\n")
+            }
+        }
+        sb.append("\n\nHinweise, keine Werkstatt-Diagnose. Preise sind grobe Richtwerte für Teile.")
+        val tv = TextView(this).apply {
+            text = sb.toString().trim()
+            setTextColor(Theme.TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            setLineSpacing(0f, 1.15f)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Ursachen-Diagnose – ${PROFILES[engine.profileIndex].name}")
+            .setView(ScrollView(this).apply { addView(tv) })
+            .setPositiveButton("Schließen", null)
+            .setNeutralButton("Gemisch zurücksetzen") { _, _ ->
+                AlertDialog.Builder(this)
+                    .setMessage("Gemisch-Werte neu sammeln? Sinnvoll nach einer Reparatur, z. B. neuer Unterdruckschlauch oder Lambdasonde.")
+                    .setPositiveButton("Zurücksetzen") { _, _ -> engine.resetMixture() }
+                    .setNegativeButton("Abbrechen", null)
+                    .show()
+            }
             .show()
     }
 

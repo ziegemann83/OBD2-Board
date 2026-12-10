@@ -1,11 +1,14 @@
-# OBD2 Board 1.0.1
+# OBD2 Board 1.0.2
 
-**Gegen Hänger**
-- **Wächter für die Adapter-Verbindung:** Antwortet der Adapter über eine Minute lang gar nicht mehr
-  (z. B. weil die Bluetooth-Verbindung halb tot ist), baut die App die Verbindung von selbst neu auf,
-  statt mit eingefrorenen Werten stehen zu bleiben.
-- **Sicherung in Google Drive läuft im Hintergrund.** Vorher konnte das Schreiben nach einer Fahrt die
-  Bedienung einige Sekunden blockieren. Außerdem wurde beim Einrichten doppelt gesichert.
-- **Hänger-Melder:** Reagiert die Oberfläche länger als 4 Sekunden nicht, schreibt die App ins
-  Diagnose-Protokoll, wo sie gerade hängt, und später, wie lange es gedauert hat. Abstürze landen dort ebenfalls.
-  Wenn es wieder hängt: Diagnose-Protokoll → „In Ordner“ oder Teilen, dann lässt sich die Stelle gezielt beheben.
+**Behoben: Werte blieben minutenlang stehen**
+
+Das Diagnose-Protokoll der Testfahrt hat die Ursache gezeigt: Das Motorsteuergerät des Bora
+(K-Leitung, ISO 9141-2) bricht die Verbindung während der Fahrt ab und zu ab. Danach antwortete
+es nur noch mit „NO DATA“, und der Adapter baute die Verbindung nicht von selbst neu auf. Die App
+zeigte so lange die letzten Werte weiter an – bis zu 7 Minuten lang – und zählte mit diesen
+alten Werten Kilometer weiter.
+
+- Antwortet das Steuergerät zwei Runden lang nicht, baut die App die Verbindung zum Steuergerät
+  sofort neu auf (dauert etwa 3 Sekunden).
+- Alte Werte werden dabei verworfen, statt eingefroren angezeigt und mitgezählt zu werden.
+- Im Diagnose-Protokoll steht jeder Neuaufbau als „Bus wird neu initialisiert“.

@@ -182,6 +182,32 @@ class ElmSource(
         return sb.toString()
     }
 
+    private var reinitCount = 0
+
+    /**
+     * Closes the protocol and sends 0100 again, which makes the ELM327 do a fresh bus init
+     * (about 3 s on ISO 9141). False when the ECU still stays silent (ignition off?); the caller
+     * then tries again on a later round.
+     */
+    private fun reinitEcu(): Boolean {
+        reinitCount++
+        log.add("Steuergerät antwortet nicht mehr (NO DATA) – Bus wird neu initialisiert (Versuch $reinitCount)")
+        listener.onStatus("Steuergerät antwortet nicht – Verbindung wird erneuert …", false)
+        try {
+            command("ATPC")
+        } catch (_: IOException) {
+        }
+        val reply = command("0100", 12000)
+        return if (Elm.parsePidReply(reply, Pid.SUPPORTED_01_20) != null) {
+            log.add("Steuergerät wieder verbunden")
+            true
+        } else {
+            log.add("Neuinitialisierung ohne Antwort: ${DiagLog.clean(reply)}")
+            Thread.sleep(2000)
+            false
+        }
+    }
+
     private fun isError(raw: String) =
         raw.contains("UNABLE") || raw.contains("ERROR") || raw.contains("STOPPED") || raw.contains("?")
 
@@ -319,12 +345,15 @@ class ElmSource(
             "Verbunden · Methode: " + if (airPid == Pid.MAF) "Luftmasse (MAF)" else "Saugrohrdruck (MAP)",
             true,
         )
+        reinitCount = 0
 
         val values = HashMap<Int, Double>()
         var voltage: Double? = null
         var mil: Pair<Boolean, Int>? = null
         var cycle = 0
         var failures = 0
+        var deadRounds = 0
+        val connectedText = "Verbunden · Methode: " + if (airPid == Pid.MAF) "Luftmasse (MAF)" else "Saugrohrdruck (MAP)"
         while (running) {
             handleRequests(supported)
             // 0-100 mode: speed as often as possible, rpm and air (pressure or MAF) every 3rd round so
@@ -337,6 +366,8 @@ class ElmSource(
             }
             if (!speedOnly && !focus && slow.isNotEmpty()) pids.add(slow[cycle % slow.size])
             var o2: Double? = null
+            var answered = 0
+            var noData = 0
             for (pid in pids) {
                 val raw = command("01" + Pid.hex(pid))
                 val data = Elm.parsePidReply(raw, pid)
@@ -344,11 +375,26 @@ class ElmSource(
                 if (v != null) {
                     if (pid == o2Pid) o2 = v else values[pid] = v
                     failures = 0
+                    answered++
                 } else if (isError(raw)) {
                     failures++
+                } else if (raw.contains("NO DATA")) {
+                    noData++
                 }
             }
             if (failures > 6) throw IOException("Verbindung zum Steuergerät verloren")
+            // K-line (ISO 9141) ECUs sometimes drop the session mid-drive: from then on every request
+            // gets NO DATA and cheap ELM327 clones never re-initialise by themselves. Two silent rounds
+            // in a row: forget the stale values (else the screen freezes on them) and wake the bus again.
+            if (answered == 0 && noData > 0) deadRounds++ else if (answered > 0) deadRounds = 0
+            if (deadRounds >= 2) {
+                values.clear()
+                o2 = null
+                if (reinitEcu()) {
+                    deadRounds = 0
+                    listener.onStatus(connectedText, true)
+                }
+            }
             if (!speedOnly && !focus) {
                 // Engine off or cranking: voltage every round, so rest voltage and the
                 // cranking dip are caught; otherwise every 15th round.

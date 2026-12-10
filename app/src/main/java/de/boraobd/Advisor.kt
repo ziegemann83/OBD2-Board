@@ -6,12 +6,36 @@ enum class Level { INFO, WARN, ALARM }
 
 data class Advice(val text: String, val level: Level)
 
+/**
+ * Decides whether the alternator really isn't charging. At warm idle with lights, blower and rear
+ * window heating on, an old VW alternator only manages about 12.7–13.0 V, which is fine. So:
+ * at idle (below 1200 rpm) only below 12.5 V, when driving below 13.0 V, and in both cases only
+ * after 30 s in a row, so short dips (cooling fan starting, power steering) don't warn.
+ */
+class ChargeWatch(private val holdMs: Long = 30_000) {
+    private var lowSinceMs: Long? = null
+
+    fun update(rpm: Double?, voltage: Double?, nowMs: Long): Boolean {
+        if (rpm == null || voltage == null || rpm < 500) {
+            lowSinceMs = null
+            return false
+        }
+        val limit = if (rpm < 1200) 12.5 else 13.0
+        if (voltage >= limit) {
+            lowSinceMs = null
+            return false
+        }
+        val since = lowSinceMs ?: nowMs.also { lowSinceMs = it }
+        return nowMs - since >= holdMs
+    }
+}
+
 /** Warnings and driving tips from the live values. */
 object Advisor {
     private fun f(v: Double) = String.format(Locale.GERMANY, "%+.0f", v)
 
     /** Most important warning, or null. */
-    fun warning(s: EngineSample): Advice? {
+    fun warning(s: EngineSample, chargeLow: Boolean = false): Advice? {
         val rpm = s.rpm ?: 0.0
         val coolant = s.coolantC
         if (s.milOn == true) {
@@ -21,7 +45,7 @@ object Advisor {
         if (coolant != null && coolant >= 105) {
             return Advice("Kühlwasser zu heiß (${coolant.toInt()} °C) – anhalten!", Level.ALARM)
         }
-        if (s.voltage != null && rpm > 500 && s.voltage < 13.0) {
+        if (chargeLow && s.voltage != null) {
             return Advice(
                 "Batterie lädt nicht (${String.format(Locale.GERMANY, "%.1f", s.voltage)} V) – Lichtmaschine prüfen",
                 Level.ALARM,

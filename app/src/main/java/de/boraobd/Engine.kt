@@ -116,6 +116,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     private var lastSaveMs = 0L
     /** Since when the ECU no longer answers (ignition off) or the adapter is gone. */
     private var ecuSilentSinceMs: Long? = null
+    private val chargeWatch = ChargeWatch()
     /** When the OttoScreen reported losing external power. */
     private var powerLostMs: Long? = null
     /** Summary of a trip that was cut off by a power loss, shown once when the screen opens. */
@@ -906,7 +907,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             tip = if (fuelCut) Advisor.tip(s, true)
             else Gears.shiftUp(gear, s.rpm, s.mapKpa, s.coolantC, Gears.table(profileIndex).size)
                 ?.let { "Tipp: in den $it. Gang schalten" } ?: Advisor.tip(s, false),
-            warning = Advisor.warning(s) ?: thermostat.advice() ?: batteryAdvice() ?: maintenanceAdviceCached(now),
+            warning = Advisor.warning(s, chargeWatch.update(s.rpm, s.voltage, now)) ?: thermostat.advice() ?: batteryAdvice() ?: maintenanceAdviceCached(now),
             gear = gear,
             ecoRatio = ecoRatio,
             ghostDeltaL = ghostDelta,

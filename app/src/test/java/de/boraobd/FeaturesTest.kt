@@ -138,6 +138,8 @@ class FeaturesTest {
         assertEquals(Level.WARN, lean.level)
         assertTrue(lean.text.contains("mager"))
         assertNull(Advisor.warning(EngineSample(coolantC = 90.0, rpm = 900.0, stftPct = 1.0, ltftPct = 2.0, voltage = 14.0)))
+        assertEquals(Level.ALARM, Advisor.warning(EngineSample(rpm = 2000.0, voltage = 12.6), chargeLow = true)!!.level)
+        assertNull(Advisor.warning(EngineSample(coolantC = 90.0, rpm = 800.0, voltage = 12.8)))
     }
 
     @Test
@@ -175,5 +177,25 @@ class FeaturesTest {
         // 2026-12-10 23:30 Berlin = 22:30 UTC
         val ms = 1_796_941_800_000L
         assertEquals(PriceHistory.epochDay(ms - 3_600_000L, tz), PriceHistory.epochDay(ms, tz))
+    }
+
+    @Test
+    fun chargeWarningIgnoresIdleWinterLoadAndShortDips() {
+        val w = ChargeWatch()
+        // 12.8 V at idle for a minute: normal with lights and heater on
+        for (t in 0..60) assertFalse(w.update(780.0, 12.8, t * 1000L))
+        // Driving at 12.8 V: warns only after 30 s
+        val d = ChargeWatch()
+        assertFalse(d.update(2200.0, 12.8, 0))
+        assertFalse(d.update(2200.0, 12.8, 29_000))
+        assertTrue(d.update(2200.0, 12.8, 30_000))
+        // Recovers as soon as it charges again
+        assertFalse(d.update(2200.0, 13.9, 31_000))
+        // Idle really low (12.3 V) for 30 s: warns
+        val i = ChargeWatch()
+        assertFalse(i.update(760.0, 12.3, 0))
+        assertTrue(i.update(760.0, 12.3, 30_000))
+        // Engine off never warns
+        assertFalse(ChargeWatch().update(0.0, 12.0, 100_000))
     }
 }

@@ -998,7 +998,7 @@ class MainActivity : Activity(), EngineListener {
                     "${Build.MANUFACTURER} ${Build.MODEL} · Profil ${PROFILES[engine.profileIndex].name}\n\n"
                 share("OBD2 Board Diagnose-Protokoll", head + all.joinToString("\n"))
             }
-            .setNegativeButton("Leeren") { _, _ -> engine.diag.clear() }
+            .setNegativeButton("In Ordner") { _, _ -> saveDiagToFolder() }
             .show()
         scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
     }
@@ -1742,11 +1742,12 @@ class MainActivity : Activity(), EngineListener {
                 if (engine.backupFolder() != null) {
                     AlertDialog.Builder(this@MainActivity)
                         .setTitle("Automatische Sicherung")
-                        .setItems(arrayOf("Anderen Ordner wählen", "Jetzt sichern", "Ausschalten")) { _, i ->
+                        .setItems(arrayOf("Anderen Ordner wählen", "Jetzt sichern", "Diagnose-Protokoll jetzt speichern", "Ausschalten")) { _, i ->
                             when (i) {
                                 0 -> chooseBackupFolder()
                                 1 -> toast(engine.autoBackup(force = true)?.let { "Fehlgeschlagen: $it" } ?: "Gesichert")
-                                2 -> {
+                                2 -> saveDiagToFolder()
+                                3 -> {
                                     engine.setBackupFolder(null)
                                     text = "Ordner wählen"
                                 }
@@ -1759,6 +1760,10 @@ class MainActivity : Activity(), EngineListener {
             }
             box.addView(this)
         }
+        val exportTrips = check(
+            "Nach jeder Fahrt Aufzeichnung und Diagnose-Protokoll in diesen Ordner legen",
+            engine.exportTrips,
+        )
         val autoUpdate = check("Täglich nach App-Updates suchen", engine.prefs.getBoolean("autoUpdate", true))
 
         label("Spritpreis")
@@ -1801,6 +1806,7 @@ class MainActivity : Activity(), EngineListener {
                 num(mass)?.toInt()?.takeIf { it in 600..3000 }?.let { engine.massKg = it }
                 engine.prefs.edit().putBoolean("autoUpdate", autoUpdate.isChecked)
                     .putBoolean("autoPip", autoPip.isChecked).apply()
+                engine.exportTrips = exportTrips.isChecked
                 engine.alarmPrice = num(alarm)?.takeIf { it in 0.5..5.0 } ?: 0.0
                 num(price)?.takeIf { it in 0.5..5.0 }?.let { engine.manualPrice = it }
                 num(tankSize)?.takeIf { it in 20.0..150.0 }?.let { engine.tank.tankSizeL = it }
@@ -2093,6 +2099,19 @@ class MainActivity : Activity(), EngineListener {
             }
             .setNegativeButton("Abbrechen", null)
             .show()
+    }
+
+    /** Saves the diagnostic log (and the running trip's recording) into the backup folder. */
+    private fun saveDiagToFolder() {
+        if (engine.backupFolder() == null) {
+            toast("Erst einen Ordner wählen, z. B. in Google Drive")
+            chooseBackupFolder()
+            return
+        }
+        toast("Wird gespeichert …")
+        engine.exportTripFiles(engine.recorder.file, System.currentTimeMillis()) { err ->
+            toast(err?.let { "Fehlgeschlagen: $it" } ?: "Im Ordner gespeichert")
+        }
     }
 
     private fun chooseBackupFolder() {

@@ -258,7 +258,14 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         tank.exact = prefs.getBoolean("tankExact", true)
         realTrip.restoreState(prefs.getString("tripState", null))
         realTrip.vehicle = profileIndex
-        realTrip.checkTimeout(System.currentTimeMillis())?.let { store.append(it) }
+        diag.attach(File(ctx.filesDir, "diagnose.log"))
+        diag.add("App gestartet")
+        realTrip.checkTimeout(System.currentTimeMillis())?.let {
+            // The OttoScreen lost power before the trip could end: store it now and export its files.
+            store.append(it)
+            diag.add("Fahrt vom letzten Mal abgeschlossen: ${it.toCsv()}")
+            exportTripFiles(File(recorder.dir, Recordings.fileName(it.startMs)), it.startMs)
+        }
         main.postDelayed(ticker, 5000)
         main.postDelayed(priceRefresher, 3000)
         diag.add("App gestartet, Profil ${PROFILES[profileIndex].name}")
@@ -833,6 +840,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         eco.reset()
         idle.reset()
         ghost = null
+        val recFile = recorder.file
         recorder.stop()
         store.append(r)
         saveState()
@@ -840,6 +848,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         val newAch = newAchievements(before + r)
         lastSummary = TripSummary(r, comparison, ghostText, lastEcoHints, newAch)
         autoBackup()
+        exportTripFiles(recFile, r.startMs)
         if (!activityVisible && r.km >= 0.5) notifyTripEnd(lastSummary!!)
         listeners.forEach { it.onTripFinished(r) }
     }
@@ -1034,20 +1043,79 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         if (uri != null) autoBackup(force = true)
     }
 
+    /** Creates a file in the chosen folder (e.g. Google Drive) and lets [write] fill it. */
+    private fun writeToFolder(name: String, mime: String, write: (java.io.OutputStream) -> Unit) {
+        val tree = backupFolder() ?: throw IllegalStateException("kein Ordner gewählt")
+        val cr = ctx.contentResolver
+        val parent = android.provider.DocumentsContract.buildDocumentUriUsingTree(
+            tree, android.provider.DocumentsContract.getTreeDocumentId(tree),
+        )
+        val doc = android.provider.DocumentsContract.createDocument(cr, parent, mime, name)
+            ?: throw IllegalStateException("Datei nicht angelegt")
+        cr.openOutputStream(doc)?.use(write) ?: throw IllegalStateException("nicht beschreibbar")
+    }
+
+    /** Save recording and diagnostic log of every trip to the folder. */
+    var exportTrips: Boolean
+        get() = prefs.getBoolean("exportTrips", true)
+        set(v) = prefs.edit().putBoolean("exportTrips", v).apply()
+
+    private fun diagHeader(): String {
+        val version = try {
+            ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName
+        } catch (e: Exception) {
+            "?"
+        }
+        return "OBD2 Board $version · Android ${Build.VERSION.RELEASE} · ${Build.MANUFACTURER} ${Build.MODEL} · " +
+            "Profil ${PROFILES[profileIndex].name} · Faktor ${calc.calibration}\n\n"
+    }
+
+    /**
+     * Copies the diagnostic log (and the recording, if any) into the backup folder.
+     * Runs in the background; the result goes to the diagnostic log and to [done].
+     */
+    fun exportTripFiles(recording: File?, startMs: Long, done: ((String?) -> Unit)? = null) {
+        if (backupFolder() == null) {
+            done?.invoke("Kein Ordner gewählt (⚙ → Automatische Sicherung)")
+            return
+        }
+        if (done == null && !exportTrips) return
+        val logFile = diag.flush()
+        val header = diagHeader()
+        val name = java.text.SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.GERMANY).format(java.util.Date(startMs))
+        Thread {
+            val error = try {
+                writeToFolder("diagnose_$name.txt", "text/plain") { out ->
+                    out.write(header.toByteArray())
+                    if (logFile != null && logFile.exists()) {
+                        // A freshly rotated log is short: include the previous file too.
+                        val old = File(logFile.path + ".1")
+                        if (old.exists() && logFile.length() < 300_000) old.inputStream().use { it.copyTo(out) }
+                        logFile.inputStream().use { it.copyTo(out) }
+                    } else {
+                        out.write(diag.snapshot().joinToString("\n").toByteArray())
+                    }
+                }
+                if (recording != null && recording.exists() && recording.length() > 0) {
+                    writeToFolder("fahrt_$name.csv", "text/csv") { out -> recording.inputStream().use { it.copyTo(out) } }
+                }
+                null
+            } catch (e: Exception) {
+                e.message ?: e.javaClass.simpleName
+            }
+            diag.add(if (error == null) "In Ordner gespeichert: Fahrt $name" else "Speichern in Ordner fehlgeschlagen: $error")
+            done?.let { cb -> main.post { cb(error) } }
+        }.start()
+    }
+
     /** Writes a backup into the chosen folder, at most once a day. Returns an error text. */
     fun autoBackup(force: Boolean = false): String? {
-        val tree = backupFolder() ?: return null
+        backupFolder() ?: return null
         val today = PriceHistory.epochDay(System.currentTimeMillis())
         if (!force && prefs.getLong("backupDay", -1) == today) return null
         return try {
-            val cr = ctx.contentResolver
-            val parent = android.provider.DocumentsContract.buildDocumentUriUsingTree(
-                tree, android.provider.DocumentsContract.getTreeDocumentId(tree),
-            )
             val name = "obd2-board-sicherung-" + java.text.SimpleDateFormat("yyyy-MM-dd", Locale.GERMANY).format(java.util.Date()) + ".json"
-            val doc = android.provider.DocumentsContract.createDocument(cr, parent, "application/json", name)
-                ?: throw IllegalStateException("Datei nicht angelegt")
-            cr.openOutputStream(doc)?.use { it.write(exportBackup().toByteArray()) } ?: throw IllegalStateException("nicht beschreibbar")
+            writeToFolder(name, "application/json") { it.write(exportBackup().toByteArray()) }
             prefs.edit().putLong("backupDay", today).putLong("backupLastMs", System.currentTimeMillis()).apply()
             diag.add("Automatische Sicherung: $name")
             null

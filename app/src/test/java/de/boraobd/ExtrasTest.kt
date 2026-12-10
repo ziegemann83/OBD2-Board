@@ -170,4 +170,25 @@ class ExtrasTest {
         assertFalse(Versions.isNewer("v0.4.1", "0.5.0"))
         assertFalse(Versions.isNewer("latest", "0.5.0"))
     }
+
+    @Test
+    fun diagLogSurvivesInFileAndRotates() {
+        val dir = java.nio.file.Files.createTempDirectory("diag").toFile()
+        val f = java.io.File(dir, "diagnose.log")
+        val log = DiagLog(maxLines = 2)
+        log.attach(f)
+        repeat(5) { log.add("Zeile $it") }
+        assertEquals(f, log.flush())
+        // Memory keeps only 2 lines, the file keeps all of them
+        assertEquals(2, log.snapshot().size)
+        assertEquals(5, f.readLines().size)
+        // A new session appends; an oversized file is moved aside
+        val log2 = DiagLog()
+        log2.attach(f, maxBytes = 10)
+        log2.add("neu")
+        log2.flush()
+        assertTrue(java.io.File(f.path + ".1").exists())
+        assertEquals(1, f.readLines().size)
+        dir.deleteRecursively()
+    }
 }

@@ -9,11 +9,54 @@ import java.util.Locale
 class DiagLog(private val maxLines: Int = 5000) {
     private val lines = ArrayDeque<String>()
     private val time = SimpleDateFormat("HH:mm:ss.SSS", Locale.GERMANY)
+    private val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.GERMANY)
+    private var file: java.io.File? = null
+    private var writer: java.io.Writer? = null
+    private var unflushed = 0
+
+    /**
+     * Also appends every line to [f], so the log survives the OttoScreen losing power.
+     * When the file grows over [maxBytes] it is moved to "<name>.1" and a new one is started.
+     */
+    @Synchronized
+    fun attach(f: java.io.File, maxBytes: Long = 1_500_000) {
+        try {
+            if (f.exists() && f.length() > maxBytes) {
+                val old = java.io.File(f.path + ".1")
+                old.delete()
+                f.renameTo(old)
+            }
+            file = f
+            writer = java.io.BufferedWriter(java.io.FileWriter(f, true))
+        } catch (e: Exception) {
+            writer = null
+        }
+    }
 
     @Synchronized
     fun add(message: String, nowMs: Long = System.currentTimeMillis()) {
-        lines.addLast(time.format(Date(nowMs)) + "  " + clean(message))
+        val text = clean(message)
+        lines.addLast(time.format(Date(nowMs)) + "  " + text)
         while (lines.size > maxLines) lines.removeFirst()
+        writer?.let {
+            try {
+                it.write(stamp.format(Date(nowMs)) + "  " + text + "\n")
+                if (++unflushed >= 20) flush()
+            } catch (e: Exception) {
+                writer = null
+            }
+        }
+    }
+
+    /** Writes buffered lines to the file. Returns the file, or null if none is attached. */
+    @Synchronized
+    fun flush(): java.io.File? {
+        try {
+            writer?.flush()
+        } catch (e: Exception) {
+        }
+        unflushed = 0
+        return file
     }
 
     @Synchronized

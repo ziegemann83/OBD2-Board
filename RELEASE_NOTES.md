@@ -1,8 +1,14 @@
-## OBD2 Board 0.9.4
+# OBD2 Board 0.9.5
 
-**Anzeige auf breiten, niedrigen Bildschirmen (OttoScreen)**
-- Die Reichweite wurde unten abgeschnitten, weil die rechte Spalte nicht in die Höhe passte. Auf niedrigen Bildschirmen stehen die vier Kacheln jetzt in **einer Reihe**, sodass alles passt. Wird es trotzdem zu eng, lässt sich die rechte Spalte scrollen statt zusammengequetscht zu werden.
-- Kachel-Überschriften werden bei Platzmangel gekürzt statt umbrochen.
-- Der Menüpunkt „Mini-Fenster“ erscheint nur noch, wenn das Gerät Bild-in-Bild unterstützt.
+**Nach jeder Fahrt automatisch in Google Drive (oder einen anderen Ordner)**
 
-Aus 0.9.3: Reichweite mit Tanknadel-Schätzung („Tanken“ → „Nicht voll? Tanknadel“).
+- Ist unter ⚙ → „Automatische Sicherung“ ein Ordner gewählt, legt die App nach jeder Fahrt
+  die **Aufzeichnung** (`fahrt_…csv`) und das **Diagnose-Protokoll** (`diagnose_…txt`) dort ab.
+- Abschaltbar unter ⚙: „Nach jeder Fahrt Aufzeichnung und Diagnose-Protokoll in diesen Ordner legen“.
+- Diagnose-Protokoll → **„In Ordner“** speichert es sofort, auch mitten in der Fahrt.
+- Das Diagnose-Protokoll wird jetzt laufend in eine Datei geschrieben. Es geht also nicht mehr verloren,
+  wenn die OttoScreen beim Abziehen des Schlüssels sofort ausgeht. Endet eine Fahrt so,
+  speichert die App ihre Dateien beim nächsten Start.
+
+Für Google Drive: Drive-App aus dem Play Store installieren und anmelden,
+dann ⚙ → „Ordner wählen“ → links im Menü „Drive“ → Ordner anlegen und auswählen.

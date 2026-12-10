@@ -101,6 +101,7 @@ class ElmSource(
             }
             val bitmap = Elm.parsePidReply(reply, Pid.SUPPORTED_01_20)
             if (bitmap != null) {
+                activeProtocol = p
                 log.add("Steuergerät antwortet mit Protokoll ${label(p)}")
                 listener.onProtocol(p)
                 return bitmap
@@ -189,21 +190,42 @@ class ElmSource(
      * (about 3 s on ISO 9141). False when the ECU still stays silent (ignition off?); the caller
      * then tries again on a later round.
      */
+    @Volatile
+    private var activeProtocol: String? = null
+
+    private fun ecuAnswered(reply: String) = Elm.parsePidReply(reply, Pid.SUPPORTED_01_20) != null
+
     private fun reinitEcu(): Boolean {
         reinitCount++
         log.add("Steuergerät antwortet nicht mehr (NO DATA) – Bus wird neu initialisiert (Versuch $reinitCount)")
         listener.onStatus("Steuergerät antwortet nicht – Verbindung wird erneuert …", false)
+        // Quick way: close the protocol, the next request does a fresh bus init.
         try {
             command("ATPC")
         } catch (_: IOException) {
         }
-        val reply = command("0100", 12000)
-        return if (Elm.parsePidReply(reply, Pid.SUPPORTED_01_20) != null) {
+        var reply = command("0100", 12000)
+        // The Ricokey clone ignores ATPC: then 0100 answers NO DATA at once, without "BUS INIT".
+        // A full adapter reset does force the bus init (seen in every fresh connect).
+        if (!ecuAnswered(reply) && !reply.contains("BUS INIT")) {
+            log.add("Adapter hat den Bus nicht neu aufgebaut – Adapter wird zurückgesetzt")
+            command("ATZ", 5000)
+            Thread.sleep(500)
+            for (c in listOf("ATE0", "ATL0", "ATS0", "ATH0", "ATAT1")) command(c)
+            val p = activeProtocol ?: "3"
+            command(if (p.endsWith("/KW0")) "ATKW0" else "ATKW1")
+            command("ATSP" + p.substringBefore('/'))
+            reply = command("0100", 12000)
+        }
+        return if (ecuAnswered(reply)) {
             log.add("Steuergerät wieder verbunden")
+            reinitCount = 0
             true
         } else {
             log.add("Neuinitialisierung ohne Antwort: ${DiagLog.clean(reply)}")
-            Thread.sleep(2000)
+            // Engine stopped or ignition off: don't hammer the bus every 3 s, after 5 tries every 15 s
+            val until = System.currentTimeMillis() + if (reinitCount > 5) 15000 else 2000
+            while (running && System.currentTimeMillis() < until) Thread.sleep(250)
             false
         }
     }

@@ -1,10 +1,12 @@
-# OBD2 Board 1.0.4
+# OBD2 Board 1.0.5
 
-**Keine nervige Batterie-Warnung mehr im Stand**
+**Neuverbinden funktioniert jetzt auch mit dem Ricokey-Adapter**
 
-Im Leerlauf mit Licht, Gebläse und Heckscheibenheizung schafft die Lichtmaschine des Bora nur
-etwa 12,7–13,0 V. Das ist normal, die App hat dabei aber „Batterie lädt nicht“ gemeldet.
+Die Testfahrten mit 1.0.4 zeigen: Während der Fahrt gab es keinen einzigen Verbindungsabbruch
+mehr. Nach dem Abstellen klappte das Neuverbinden aber nicht – der Adapter ignoriert den Befehl,
+die Verbindung zum Steuergerät zu schließen, und meldete sofort wieder „NO DATA“.
 
-- Im Leerlauf warnt die App erst unter **12,5 V**, beim Fahren (ab 1200 U/min) unter **13,0 V**.
-- In beiden Fällen erst, wenn die Spannung **30 Sekunden am Stück** so niedrig bleibt. Kurze
-  Einbrüche, etwa wenn der Kühlerlüfter anläuft, lösen keine Warnung mehr aus.
+- Baut der Adapter die Verbindung nicht von selbst neu auf, setzt die App ihn jetzt komplett
+  zurück und verbindet neu (rund 4 Sekunden). So hat es bei jedem Neustart der App geklappt.
+- Bei stehendem Motor oder Zündung aus versucht die App es nach 5 erfolglosen Versuchen nur noch
+  alle 15 Sekunden statt alle 3 Sekunden.

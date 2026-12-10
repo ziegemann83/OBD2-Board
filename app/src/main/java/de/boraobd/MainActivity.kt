@@ -767,7 +767,7 @@ class MainActivity : Activity(), EngineListener {
                 "Live-Werte (alles, was das Auto liefert)" to { showLiveValues() },
                 "AU-/TÜV-Check (Prüfbereitschaft)" to { showReadiness() },
                 "Ursachen-Diagnose (Gemisch, Temperaturgeber, Fehler)" to { showCauses() },
-                "Fahrzeug-Check (Leerlauf, Thermostat, Batterie, Lambda)" to { showChecks() },
+                "Fahrzeug-Check (Lüfter, Aussetzer, Tacho, Winterstart, Batterie …)" to { showChecks() },
                 "Motorgesundheit über Zeit" to { showHealth() },
                 "Fehler-Historie" to { showDtcHistory() },
                 "Wartung, Ölwechsel und HU" to { showMaintenance() },
@@ -1082,13 +1082,59 @@ class MainActivity : Activity(), EngineListener {
         sb.append(engine.lambdaVerdict() ?: "Noch nicht getestet – „Lambda-Test“ antippen.")
         sb.append("\n\nKURZSTRECKEN\n")
         sb.append(ShortTrips.verdict(engine.store.load()) ?: "Noch zu wenige Fahrten mit Temperaturdaten (ab 5).")
+        sb.append("\n\nKÜHLERLÜFTER\n")
+        sb.append(
+            engine.fanFinding()
+                ?: "Noch nicht beobachtet. Das geht nur im Stand mit sehr warmem Motor (über 97 °C), z. B. im Stau im Sommer. Im Winter kommt das selten vor.",
+        )
+        sb.append("\n\nZÜNDAUSSETZER IM LEERLAUF\n")
+        sb.append(
+            engine.misfireFinding()?.text()
+                ?: "Noch keine Messung. Braucht mindestens 2 Minuten Leerlauf mit warmem Motor.",
+        )
+        sb.append("\n\nTACHO UND GPS\n")
+        val speedo = engine.speedo.finding()
+        sb.append(
+            speedo?.text()
+                ?: "Wird gemessen, sobald GPS an ist: braucht etwa 3 Minuten gleichmäßige Fahrt über 40 km/h " +
+                "(bisher ${(engine.speedo.seconds / 60).toInt()} min).",
+        )
+        if (engine.speedFactor != 1.0) {
+            sb.append(String.format(Locale.GERMANY, "\nKorrektur aktiv: Geschwindigkeit × %.3f", engine.speedFactor))
+        }
+        sb.append("\n\nWINTERSTART (BATTERIE BEI KÄLTE)\n")
+        sb.append(
+            engine.winterFinding()?.text()
+                ?: "Noch keine Messung. Braucht einen Start mit kaltem Motor, bei dem die App schon vor dem Anlassen verbunden ist " +
+                "(Zündung an, kurz warten, dann starten).",
+        )
         sb.append("\n\nHinweis: Die Prüfungen sind Hinweise aus den OBD-Werten, keine Werkstatt-Diagnose.")
-        AlertDialog.Builder(this)
+        val b = AlertDialog.Builder(this)
             .setTitle("Fahrzeug-Check – ${PROFILES[engine.profileIndex].name}")
             .setView(ScrollView(this).apply { addView(monoText(sb.toString()).apply { typeface = Typeface.DEFAULT }) })
             .setPositiveButton("Schließen", null)
             .setNeutralButton("Lambda-Test") { _, _ -> showLambdaTest() }
-            .show()
+        when {
+            engine.speedFactor != 1.0 -> b.setNegativeButton("Korrektur aus") { _, _ ->
+                engine.resetSpeedCorrection()
+                toast("Tacho-Korrektur ausgeschaltet")
+            }
+            speedo != null && speedo.severity == Severity.HINT -> b.setNegativeButton("Tacho-Korrektur") { _, _ ->
+                AlertDialog.Builder(this)
+                    .setTitle("Geschwindigkeit nach GPS korrigieren?")
+                    .setMessage(
+                        "Ab jetzt rechnet die App Geschwindigkeit, Kilometer, Verbrauch pro 100 km und Reichweite mit dem GPS-Wert. " +
+                            "Danach am besten den Verbrauchs-Faktor beim nächsten Volltanken neu abgleichen.",
+                    )
+                    .setPositiveButton("Übernehmen") { _, _ ->
+                        engine.applySpeedCorrection()
+                        toast("Korrektur übernommen")
+                    }
+                    .setNegativeButton("Abbrechen", null)
+                    .show()
+            }
+        }
+        b.show()
     }
 
     private fun showLambdaTest() {

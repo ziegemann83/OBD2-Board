@@ -155,6 +155,62 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     var mixture = MixtureMap.deserialize(prefs.getString("mixture0", null))
         private set
     private val coolantCheck = CoolantSensorCheck()
+    private val fan = FanCheck()
+    private val misfire = MisfireWatch()
+    var speedo = SpeedoCheck.deserialize(prefs.getString("speedo0", null))
+        private set
+    /** Correction of the car's speed signal (1.0 = none), e.g. after GPS comparison. */
+    var speedFactor = prefs.getFloat("speedFactor0", 1f).toDouble()
+        private set
+    private var lastCrankSeen: Double? = null
+
+    fun fanFinding(): String? = fan.finding()?.text() ?: prefs.getString("checkFan$profileIndex", null)
+
+    fun misfireFinding(): Finding? {
+        val rates = MisfireWatch.deserialize(prefs.getString("misfire$profileIndex", null)) + listOfNotNull(misfire.rate())
+        return MisfireWatch.finding(rates.takeLast(10), mixture.finding())
+    }
+
+    fun coldStart(): ColdStart? = ColdStart.deserialize(prefs.getString("coldStart$profileIndex", null))
+
+    fun forecastMinC(): Double? =
+        prefs.getFloat("forecastMin", Float.NaN).toDouble().takeIf { !it.isNaN() && System.currentTimeMillis() - prefs.getLong("forecastMs", 0) < 86_400_000 }
+
+    fun winterFinding(): Finding? = WinterStart.finding(coldStart(), forecastMinC())
+
+    /** Takes over the GPS comparison: kilometres and l/100 km follow GPS from now on. */
+    fun applySpeedCorrection() {
+        speedFactor = 1.0 / speedo.ratio
+        prefs.edit().putFloat("speedFactor$profileIndex", speedFactor.toFloat()).apply()
+        diag.add("Tacho-Korrektur übernommen: Faktor $speedFactor")
+    }
+
+    fun resetSpeedCorrection() {
+        speedFactor = 1.0
+        speedo = SpeedoCheck()
+        prefs.edit().putFloat("speedFactor$profileIndex", 1f).remove("speedo$profileIndex").apply()
+    }
+
+    /** Coldest temperature of the next days (for the winter start forecast), at most every 6 hours. */
+    private fun refreshWeather() {
+        if (System.currentTimeMillis() - prefs.getLong("forecastMs", 0) < 6 * 3_600_000L) return
+        if (coldStart() == null) return // nothing to forecast yet
+        val loc = location() ?: return
+        Thread {
+            try {
+                val t = WeatherClient.minTempNext3Days(loc.first, loc.second) ?: return@Thread
+                main.post {
+                    prefs.edit().putFloat("forecastMin", t.toFloat()).putLong("forecastMs", System.currentTimeMillis()).apply()
+                    diag.add("Wettervorhersage: tiefste Temperatur $t °C")
+                    winterFinding()?.takeIf { it.severity == Severity.WARN }?.let {
+                        notify(7, "winter", "Winterstart", it.title, "Batterie vor dem Frost prüfen oder laden.", null)
+                    }
+                }
+            } catch (e: Exception) {
+                main.post { diag.add("Wettervorhersage fehlgeschlagen: ${e.message}") }
+            }
+        }.start()
+    }
 
     fun resetMixture() {
         mixture.reset()
@@ -256,6 +312,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     private val priceRefresher = object : Runnable {
         override fun run() {
             refreshPrice()
+            refreshWeather()
             main.postDelayed(this, PRICE_REFRESH_MS)
         }
     }
@@ -285,6 +342,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         wifiHost = prefs.getString("wifiHost", WifiLink.DEFAULT) ?: WifiLink.DEFAULT
         ecoBase = EcoBaseline.deserialize(prefs.getString("ecoBase$profileIndex", null))
         mixture = MixtureMap.deserialize(prefs.getString("mixture$profileIndex", null))
+        speedo = SpeedoCheck.deserialize(prefs.getString("speedo$profileIndex", null))
+        speedFactor = prefs.getFloat("speedFactor$profileIndex", 1f).toDouble()
         tank.tankSizeL = prefs.getFloat("tankSize", 55f).toDouble()
         tank.usedL = prefs.getFloat("tankUsed", 0f).toDouble()
         tank.km = prefs.getFloat("tankKm", 0f).toDouble()
@@ -354,8 +413,11 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
 
     fun setProfile(index: Int) {
         prefs.edit().putString("ecoBase$profileIndex", ecoBase.serialize())
-            .putString("mixture$profileIndex", mixture.serialize()).apply()
+            .putString("mixture$profileIndex", mixture.serialize())
+            .putString("speedo$profileIndex", speedo.serialize()).apply()
         profileIndex = index.coerceIn(0, PROFILES.size - 1)
+        speedo = SpeedoCheck.deserialize(prefs.getString("speedo$profileIndex", null))
+        speedFactor = prefs.getFloat("speedFactor$profileIndex", 1f).toDouble()
         ecoBase = EcoBaseline.deserialize(prefs.getString("ecoBase$profileIndex", null))
         mixture = MixtureMap.deserialize(prefs.getString("mixture$profileIndex", null))
         realTrip.vehicle = profileIndex
@@ -367,6 +429,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             .putString("tripState", realTrip.saveState())
             .putString("tripExtras", tripExtras())
             .putString("mixture$profileIndex", mixture.serialize())
+            .putString("speedo$profileIndex", speedo.serialize())
             .putFloat("tankUsed", tank.usedL.toFloat())
             .putFloat("tankKm", tank.km.toFloat())
             .putBoolean("tankHasFill", tank.hasFill)
@@ -672,7 +735,9 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         if (autoPrice) prices.weeklyAverage(PriceHistory.epochDay(System.currentTimeMillis())) ?: manualPrice
         else manualPrice
 
-    private fun process(s: EngineSample) {
+    private fun process(raw: EngineSample) {
+        // Speed signal corrected by the GPS comparison (if taken over)
+        val s = if (speedFactor != 1.0 && raw.speedKmh != null) raw.copy(speedKmh = raw.speedKmh * speedFactor) else raw
         val now = System.currentTimeMillis()
         val dt = if (lastSampleMs == 0L) 0.0 else (now - lastSampleMs) / 1000.0
         lastSampleMs = now
@@ -718,6 +783,29 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             idle.update(s.rpm, s.speedKmh, s.coolantC)
             mixture.add(dt, s.rpm, s.speedKmh, s.mapKpa, s.throttlePct, s.stftPct, s.ltftPct, s.fuelStatus, s.coolantC)
             if (trip.active) coolantCheck.update(dt, s.coolantC, s.iatC, s.speedKmh)
+            if (fan.update(s.coolantC, s.speedKmh, s.rpm)) {
+                diag.add("Kühlwasser über ${FanCheck.ALARM_C} °C im Stand – Lüfter?")
+                speak("Achtung, Kühlwasser sehr heiß. Motor abstellen und Kühlerlüfter prüfen.", force = true)
+            }
+            misfire.update(dt, s.rpm, s.speedKmh, s.coolantC)
+            val gps = lastFix?.takeIf {
+                android.os.SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos < 2_000_000_000L &&
+                    it.hasSpeed() && it.hasAccuracy() && it.accuracy < 20
+            }
+            speedo.add(dt, raw.speedKmh, gps?.let { it.speed * 3.6 })
+            battery.crankMinV?.let { crank ->
+                if (crank != lastCrankSeen) {
+                    lastCrankSeen = crank
+                    val rest = battery.restV
+                    val iat = s.iatC
+                    val cool = s.coolantC
+                    // Only a cold-soaked engine tells the outside temperature (intake air ≈ coolant)
+                    if (rest != null && iat != null && cool != null && kotlin.math.abs(cool - iat) <= 8) {
+                        prefs.edit().putString("coldStart$profileIndex", ColdStart(now, rest, crank, iat).serialize()).apply()
+                        diag.add("Kaltstart gemessen: Ruhe $rest V, Anlassen $crank V bei $iat °C")
+                    }
+                }
+            }
             if ((s.coolantC ?: 0.0) >= 80 && s.fuelStatus == 2) {
                 s.ltftPct?.let { ltftSum += it; ltftN++ }
                 s.stftPct?.let { stftSum += it; stftN++ }
@@ -905,6 +993,13 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             if (f.severity == Severity.WARN) diag.add("Temperatur-Check: ${f.title}")
         }
         coolantCheck.reset()
+        fan.finding()?.let { prefs.edit().putString("checkFan$profileIndex", it.text()).apply() }
+        fan.reset()
+        misfire.rate()?.let { r ->
+            val rates = (MisfireWatch.deserialize(prefs.getString("misfire$profileIndex", null)) + r).takeLast(10)
+            prefs.edit().putString("misfire$profileIndex", MisfireWatch.serialize(rates)).apply()
+        }
+        misfire.reset()
         // Details for the logbook
         val meta = TripMeta(
             r.startMs,

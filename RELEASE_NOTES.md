@@ -1,8 +1,8 @@
-## OBD2 Board 0.9.3
+## OBD2 Board 0.9.4
 
-**Reichweite**
-- Der Bora liefert den Tankinhalt nicht über OBD. Darum gibt es jetzt neben „Vollgetankt“ auch **„Nicht voll? Tanknadel“**: Reserve, ¼, ½, ¾ oder voll antippen, und die App schätzt die Reichweite ab da.
-- Die Reichweite rechnet bis 50 km im Fahrtenbuch mit 7,5 l/100 km statt mit dem Schnitt der ersten kurzen Fahrten. Danach nutzt sie deinen Schnitt, begrenzt auf 4–15 l/100 km. Unsinnig hohe Werte nach Leerlauf-Tests sind damit weg.
-- Neben der Reichweite steht „(geschätzt)“, solange der Tankinhalt nur geschätzt ist.
+**Anzeige auf breiten, niedrigen Bildschirmen (OttoScreen)**
+- Die Reichweite wurde unten abgeschnitten, weil die rechte Spalte nicht in die Höhe passte. Auf niedrigen Bildschirmen stehen die vier Kacheln jetzt in **einer Reihe**, sodass alles passt. Wird es trotzdem zu eng, lässt sich die rechte Spalte scrollen statt zusammengequetscht zu werden.
+- Kachel-Überschriften werden bei Platzmangel gekürzt statt umbrochen.
+- Der Menüpunkt „Mini-Fenster“ erscheint nur noch, wenn das Gerät Bild-in-Bild unterstützt.
 
-Außerdem aus 0.9.2: Die Verbindung zum Motorsteuergerät probiert die Protokolle einzeln durch.
+Aus 0.9.3: Reichweite mit Tanknadel-Schätzung („Tanken“ → „Nicht voll? Tanknadel“).

@@ -779,8 +779,8 @@ class MainActivity : Activity(), EngineListener {
                 "Tankstellen in der Nähe" to { showStations() },
                 "Vollgetankt eintragen" to { showRefuel() },
             ),
-            "Anzeige und Extras" to listOf(
-                "Mini-Fenster (schwebend, z. B. über CarPlay)" to { enterMiniWindow() },
+            "Anzeige und Extras" to listOfNotNull(
+                if (pipSupported()) "Mini-Fenster (schwebend, z. B. über CarPlay)" to { enterMiniWindow() } else null,
                 "Leistungsmessung (0–100, 80–120, Viertelmeile)" to { showPerf() },
                 "Kacheln anpassen" to {
                     toast("Eine Kachel (z. B. Geschwindigkeit) lange drücken und auswählen, was sie zeigen soll.")
@@ -2261,7 +2261,10 @@ class MainActivity : Activity(), EngineListener {
         }
         for (i in 0 until 4) {
             slotValue[i] = text(26f, num = true).apply { text = "–" }
-            slotCaption[i] = caption("", 11f)
+            slotCaption[i] = caption("", 11f).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
             slotUnit[i] = text(14f, Theme.MUTED).apply { setPadding(0, 0, 0, dp(2)) }
         }
         applyTileLabels()
@@ -2499,18 +2502,21 @@ class MainActivity : Activity(), EngineListener {
             addView(tipText.detached(), lp(match, dp(26)).apply { topMargin = dp(4) })
         }
 
+        // Low, wide screens (e.g. OttoScreen 1920×720): all four tiles in one row, so the range fits.
+        val low = resources.configuration.screenHeightDp in 1 until 560
+        for (i in 0 until 4) slotValue[i]?.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (low) 22f else 26f)
         val tiles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            fun row(a: View, b: View) = LinearLayout(this@MainActivity).apply {
+            fun row(vararg v: View) = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
-                addView(a, lp(0, wrap, 1f))
-                addView(b, lp(0, wrap, 1f).apply { leftMargin = dp(10) })
+                v.forEachIndexed { i, t -> addView(t, lp(0, wrap, 1f).apply { if (i > 0) leftMargin = dp(if (low) 6 else 10) }) }
             }
-            addView(row(tile(0), tile(1)))
-            addView(
-                row(tile(2), tile(3)),
-                lp(match, wrap).apply { topMargin = dp(10) },
-            )
+            if (low) {
+                addView(row(tile(0), tile(1), tile(2), tile(3)))
+            } else {
+                addView(row(tile(0), tile(1)))
+                addView(row(tile(2), tile(3)), lp(match, wrap).apply { topMargin = dp(10) })
+            }
         }
 
         val range = card(padV = 10).apply {
@@ -2524,11 +2530,16 @@ class MainActivity : Activity(), EngineListener {
             addView(fuelBar.detached(), lp(match, dp(8)).apply { topMargin = dp(8) })
         }
 
-        val right = LinearLayout(this).apply {
+        val rightContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(tripCard(withAvgColumn = false))
-            addView(tiles, lp(match, wrap).apply { topMargin = dp(10) })
-            addView(range, lp(match, wrap).apply { topMargin = dp(10) })
+            addView(tiles, lp(match, wrap).apply { topMargin = dp(if (low) 8 else 10) })
+            addView(range, lp(match, wrap).apply { topMargin = dp(if (low) 8 else 10) })
+        }
+        // Scrolls instead of squeezing the cards if the screen is still too low.
+        val right = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(rightContent)
         }
 
         val main = LinearLayout(this).apply {

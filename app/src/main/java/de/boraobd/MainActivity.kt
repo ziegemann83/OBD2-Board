@@ -795,6 +795,7 @@ class MainActivity : Activity(), EngineListener {
                 "Adapter-Check (Klon? Wie schnell?)" to { showAdapterCheck() },
                 "Diagnose-Protokoll" to { showDiag() },
                 "Datensicherung" to { showBackup() },
+                "Speicherplatz" to { showStorage() },
                 "Einrichtung erneut durchgehen" to { startSetup(force = true) },
                 "Nach Updates suchen (installiert: ${Updater.localVersion(this)})" to { checkUpdate(manual = true) },
             ),
@@ -2095,6 +2096,47 @@ class MainActivity : Activity(), EngineListener {
                 toast("Gespeichert")
             }
             .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    // ---------- Storage ----------
+
+    private fun showStorage() {
+        fun mb(b: Long) = String.format(Locale.GERMANY, "%.1f MB", b / 1048576.0)
+        val tiles = OsmTiles.cacheFolder(this)
+        val rec = engine.recorder
+        val count = rec.list().size
+        val diagBytes = listOf("diagnose.log", "diagnose.log.1").sumOf { java.io.File(filesDir, it).length() }
+        val other = (filesDir.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L) - diagBytes
+        val total = rec.totalBytes() + Recorder.folderBytes(tiles) + diagBytes + other
+        val free = filesDir.usableSpace
+        val text = "OBD2 Board belegt insgesamt ${mb(total)}:\n\n" +
+            "• Fahrt-Aufzeichnungen: ${mb(rec.totalBytes())} ($count Fahrten, höchstens 100 bzw. ${mb(Recorder.MAX_BYTES)})\n" +
+            "• Kartenkacheln: ${mb(Recorder.folderBytes(tiles))} (höchstens ${mb(OsmTiles.MAX_CACHE_BYTES)})\n" +
+            "• Diagnose-Protokoll: ${mb(diagBytes)} (höchstens etwa 3 MB)\n" +
+            "• Fahrtenbuch, Einstellungen und Rest: ${mb(other)}\n\n" +
+            "Frei auf der OttoScreen: ${mb(free)}\n\n" +
+            "Die App löscht von selbst die ältesten Aufzeichnungen und Kacheln, wenn die Grenzen erreicht sind. " +
+            "Fahrtenbuch und Statistik bleiben dabei erhalten."
+        AlertDialog.Builder(this)
+            .setTitle("Speicherplatz")
+            .setMessage(text)
+            .setPositiveButton("Schließen", null)
+            .setNeutralButton("Kartenkacheln löschen") { _, _ ->
+                tiles.listFiles()?.forEach { it.delete() }
+                toast("Kartenkacheln gelöscht")
+            }
+            .setNegativeButton("Alte Fahrten löschen") { _, _ ->
+                AlertDialog.Builder(this)
+                    .setTitle("Alte Aufzeichnungen löschen?")
+                    .setMessage("Behalten werden die letzten 10 Fahrten. Fahrtenbuch und Statistik bleiben erhalten, nur Diagramme und Karten der älteren Fahrten sind dann weg.")
+                    .setPositiveButton("Löschen") { _, _ ->
+                        rec.cleanup(keepCount = 10)
+                        toast("Gelöscht")
+                    }
+                    .setNegativeButton("Abbrechen", null)
+                    .show()
+            }
             .show()
     }
 

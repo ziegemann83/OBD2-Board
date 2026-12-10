@@ -57,11 +57,33 @@ class Recorder(val dir: File, private val keep: Int = 100, private val intervalM
     fun list(): List<File> =
         dir.listFiles { f -> f.name.endsWith(".csv") }?.sortedByDescending { it.name }.orEmpty()
 
-    private fun cleanup() {
-        list().filter { !it.name.contains("demo") }.drop(keep).forEach { it.delete() }
+    /** Keeps the newest [keep] recordings and at most [maxBytes] in total. */
+    fun cleanup(keepCount: Int = keep, maxBytes: Long = MAX_BYTES) {
+        var total = 0L
+        list().filter { !it.name.contains("demo") }.forEachIndexed { i, f ->
+            total += f.length()
+            // never delete the file being written
+            if (f != file && (i >= keepCount || total > maxBytes)) f.delete()
+        }
     }
 
+    fun totalBytes(): Long = list().sumOf { it.length() }
+
     companion object {
+        const val MAX_BYTES = 40L * 1024 * 1024
+
+        /** Deletes the oldest files in [dir] until it holds at most [maxBytes]. */
+        fun trimFolder(dir: File, maxBytes: Long) {
+            val files = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
+            var total = 0L
+            files.forEach { f ->
+                total += f.length()
+                if (total > maxBytes) f.delete()
+            }
+        }
+
+        fun folderBytes(dir: File): Long = dir.listFiles()?.sumOf { it.length() } ?: 0L
+
         fun read(f: File): List<RecRow> =
             if (!f.exists()) emptyList() else f.readLines().mapNotNull { RecRow.fromCsv(it) }
     }

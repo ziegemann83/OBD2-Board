@@ -1,13 +1,9 @@
-# OBD2 Board 0.9.6
+# OBD2 Board 0.9.7
 
-**Verbrauchs-Karte zeigt jetzt die Strecken**
-- Statt grober Kästchen werden die gefahrenen Strecken als Linien gezeichnet, eingefärbt nach Verbrauch.
-- Die Farbe geht fließend von grün (sparsam) über gelb nach rot (viel) und wird über einige Sekunden geglättet.
-- Auch die Fahrtenkarte einer Aufzeichnung und die Verbrauchskurve auf dem Hauptbildschirm haben jetzt fließende Farben statt harter Stufen.
-
-**Wenn die OttoScreen beim Schlüsselabziehen sofort ausgeht**
-- Fahrt, Aufzeichnung und Diagnose-Protokoll werden alle 5 Sekunden gesichert (vorher nur etwa alle 40 Sekunden).
-- Beim nächsten Start wird die Fahrt mit Eco-Note und Höchsttemperatur abgeschlossen, und die **Zusammenfassung erscheint sofort**.
-- Antwortet das Steuergerät nicht mehr (Zündung aus), endet die Fahrt nach 45 Sekunden statt nach 2 Minuten.
-- Meldet die OttoScreen, dass der Strom weg ist, endet sie schon nach 15 Sekunden.
-- Das Diagnose-Protokoll zeigt jetzt, was die OttoScreen beim Abschalten meldet.
+**Damit die OttoScreen nicht vollläuft**
+- Fahrt-Aufzeichnungen: höchstens 100 Fahrten **und** höchstens 40 MB. Die ältesten werden automatisch gelöscht.
+- Kartenkacheln: höchstens 25 MB, beim App-Start werden die ältesten entfernt.
+- Diagnose-Protokoll: höchstens etwa 3 MB.
+- Fahrtenbuch, Statistik und Einstellungen sind winzig und bleiben immer erhalten.
+- Neu: Mehr → Adapter und System → **Speicherplatz** zeigt, was die App belegt und wie viel frei ist.
+  Dort lassen sich auch Kartenkacheln und alte Aufzeichnungen (bis auf die letzten 10) von Hand löschen.

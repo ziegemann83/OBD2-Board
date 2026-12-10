@@ -32,6 +32,18 @@ class OsmTiles(context: Context, private val onLoaded: () -> Unit) {
 
     companion object {
         private val pool = Executors.newFixedThreadPool(2)
+        const val MAX_CACHE_BYTES = 25L * 1024 * 1024
+        @Volatile private var trimmed = false
+
+        fun cacheFolder(context: Context) = File(context.cacheDir, "tiles")
+    }
+
+    init {
+        // Once per app start: keep the map cache small (oldest tiles go first)
+        if (!trimmed) {
+            trimmed = true
+            pool.execute { Recorder.trimFolder(cacheDir, MAX_CACHE_BYTES) }
+        }
     }
 
     fun get(z: Int, x: Int, y: Int): Bitmap? {

@@ -255,6 +255,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         tank.usedL = prefs.getFloat("tankUsed", 0f).toDouble()
         tank.km = prefs.getFloat("tankKm", 0f).toDouble()
         tank.hasFill = prefs.getBoolean("tankHasFill", false)
+        tank.exact = prefs.getBoolean("tankExact", true)
         realTrip.restoreState(prefs.getString("tripState", null))
         realTrip.vehicle = profileIndex
         realTrip.checkTimeout(System.currentTimeMillis())?.let { store.append(it) }
@@ -319,6 +320,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             .putFloat("tankUsed", tank.usedL.toFloat())
             .putFloat("tankKm", tank.km.toFloat())
             .putBoolean("tankHasFill", tank.hasFill)
+            .putBoolean("tankExact", tank.exact)
             .putString("prices", prices.serialize())
             .putString("pricesHourly", hourly.serialize())
             .putString("odo$profileIndex", odometer().toString())
@@ -1055,7 +1057,24 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         }
     }
 
-    fun rangeKm(): Double? = tank.rangeKm(TripStats.summarize(store.load()).avgPer100 ?: 7.0)
+    private var fallbackCache: Pair<Long, Double>? = null
+
+    /** Range in km; the logbook average is cached for a minute (read from file). */
+    fun rangeKm(): Double? {
+        val now = System.currentTimeMillis()
+        val fb = fallbackCache?.takeIf { now - it.first in 0..60_000 }?.second ?: run {
+            val s = TripStats.summarize(store.load())
+            FuelTank.fallback(s.km, s.liters).also { fallbackCache = now to it }
+        }
+        return tank.rangeKm(fb)
+    }
+
+    /** Fuel gauge estimate when the tank was not filled up to full. */
+    fun setTankLevel(fraction: Double) {
+        tank.setLevel(fraction)
+        saveState()
+        listeners.forEach { it.onTripChanged() }
+    }
 
     /** Fill-up: returns the suggested calibration factor (or null). */
     fun refuel(liters: Double): Double? {

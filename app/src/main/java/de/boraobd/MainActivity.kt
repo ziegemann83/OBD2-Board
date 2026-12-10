@@ -692,11 +692,11 @@ class MainActivity : Activity(), EngineListener {
         val rest = engine.tank.restL
         if (range != null && rest != null) {
             rangeText.text = "~${range.toInt()} km"
-            rangeSub.text = " · ${fmt(rest, 0)} l im Tank"
+            rangeSub.text = " · ${fmt(rest, 0)} l" + if (engine.tank.exact) " im Tank" else " (geschätzt)"
             fuelBar.fraction = rest / engine.tank.tankSizeL
         } else {
             rangeText.text = "–"
-            rangeSub.text = " nach Volltanken „Tanken“ tippen"
+            rangeSub.text = " „Tanken“ tippen"
             fuelBar.fraction = 0.0
         }
         fuelBar.invalidate()
@@ -1621,6 +1621,7 @@ class MainActivity : Activity(), EngineListener {
         AlertDialog.Builder(this)
             .setTitle("Vollgetankt")
             .setView(box)
+            .setNeutralButton("Nicht voll? Tanknadel") { _, _ -> showTankLevel() }
             .setPositiveButton("Speichern") { _, _ ->
                 val liters = input.text.toString().replace(',', '.').toDoubleOrNull()
                 if (liters == null || liters <= 0) {
@@ -1642,6 +1643,21 @@ class MainActivity : Activity(), EngineListener {
                 } else {
                     toast("Tank voll – die Reichweite wird ab jetzt berechnet")
                 }
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    /** The Bora has no fuel level over OBD: estimate from the gauge. */
+    private fun showTankLevel() {
+        val levels = listOf(
+            "Reserve (Lampe an)" to 0.12, "¼" to 0.25, "½" to 0.5, "¾" to 0.75, "voll" to 1.0,
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Wo steht die Tanknadel?")
+            .setItems(levels.map { it.first }.toTypedArray()) { _, i ->
+                engine.setTankLevel(levels[i].second)
+                toast("Reichweite wird ab jetzt geschätzt. Genauer wird es nach dem nächsten Volltanken („Tanken“).")
             }
             .setNegativeButton("Abbrechen", null)
             .show()

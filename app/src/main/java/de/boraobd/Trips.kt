@@ -134,7 +134,25 @@ class FuelTank(
     var usedL: Double = 0.0,
     var km: Double = 0.0,
     var hasFill: Boolean = false,
+    /** True after filling up to full; false when the level was only estimated from the gauge. */
+    var exact: Boolean = true,
 ) {
+    /** Level estimated from the fuel gauge (0..1); no calibration suggestion at the next fill-up. */
+    fun setLevel(fraction: Double) {
+        usedL = tankSizeL * (1 - fraction.coerceIn(0.0, 1.0))
+        km = 0.0
+        hasFill = true
+        exact = false
+    }
+
+    companion object {
+        /** Plausible consumption for the range: the logbook average after 50 km, else [default]. */
+        fun fallback(totalKm: Double, totalLiters: Double, default: Double = 7.5): Double {
+            if (totalKm < 50) return default
+            return (totalLiters / totalKm * 100).coerceIn(4.0, 15.0)
+        }
+    }
+
     fun add(liters: Double, kilometers: Double) {
         usedL += liters
         km += kilometers
@@ -146,7 +164,7 @@ class FuelTank(
     /** Range in km. Uses the average since fill-up, after 30 km; before that [fallbackPer100]. */
     fun rangeKm(fallbackPer100: Double?): Double? {
         val rest = restL ?: return null
-        val avg = if (km >= 30) usedL / km * 100.0 else fallbackPer100
+        val avg = if (km >= 30 && exact) usedL / km * 100.0 else fallbackPer100
         if (avg == null || avg <= 0.5) return null
         return rest / avg * 100.0
     }
@@ -156,10 +174,11 @@ class FuelTank(
      * (if there was a previous fill-up with enough fuel used), then resets.
      */
     fun refuel(tankedL: Double, currentCalibration: Double): Double? {
-        val suggestion = if (hasFill && usedL >= 5 && tankedL > 0) currentCalibration * tankedL / usedL else null
+        val suggestion = if (hasFill && exact && usedL >= 5 && tankedL > 0) currentCalibration * tankedL / usedL else null
         usedL = 0.0
         km = 0.0
         hasFill = true
+        exact = true
         return suggestion?.takeIf { it in 0.5..1.5 }
     }
 }

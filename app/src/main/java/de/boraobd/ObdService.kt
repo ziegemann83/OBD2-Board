@@ -78,6 +78,14 @@ class ObdService : Service(), EngineListener {
         } catch (e: Exception) {
             engine.diag.add("Vordergrund-Dienst abgelehnt: ${e.message}")
         }
+        val filter = android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_SHUTDOWN)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(powerReceiver, filter)
         engine.addListener(this)
         engine.start()
         engine.diag.add("Hintergrunddienst läuft")
@@ -94,7 +102,17 @@ class ObdService : Service(), EngineListener {
         return START_STICKY
     }
 
+    private val powerReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: android.content.Context?, i: Intent?) {
+            i?.action?.let { engine.onPowerEvent(it) }
+        }
+    }
+
     override fun onDestroy() {
+        try {
+            unregisterReceiver(powerReceiver)
+        } catch (e: Exception) {
+        }
         engine.removeListener(this)
         removeOverlay()
         super.onDestroy()

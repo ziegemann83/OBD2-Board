@@ -96,8 +96,9 @@ class TripTracker(
         return finished
     }
 
-    fun checkTimeout(nowMs: Long): TripRecord? =
-        if (active && nowMs - lastActiveMs > engineOffTimeoutMs) finish() else null
+    /** Ends the trip when the engine has been off longer than [timeoutMs] (shorter when the ignition is off). */
+    fun checkTimeout(nowMs: Long, timeoutMs: Long = engineOffTimeoutMs): TripRecord? =
+        if (active && nowMs - lastActiveMs > timeoutMs) finish() else null
 
     var vehicle = -1
 

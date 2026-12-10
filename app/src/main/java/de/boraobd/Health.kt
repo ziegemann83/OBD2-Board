@@ -23,6 +23,11 @@ class ThermostatMonitor {
         private set
     var maxCoolant: Double? = null
         private set
+
+    /** Restores the highest temperature after a power loss. */
+    fun restoreMax(v: Double?) {
+        if (v != null) maxCoolant = maxOf(maxCoolant ?: v, v)
+    }
     private var warm = false
     private var coolS = 0.0
     var coolsWhileDriving = false
@@ -242,6 +247,19 @@ class EcoScore {
     fun reset() {
         totalS = 0.0; idleS = 0.0; highRpmS = 0.0; coldHighRpmS = 0.0; hardAccelS = 0.0; lastSpeed = null
         sinceAccelS = 99.0; wastedBrakes = 0
+    }
+
+    /** Saves the counters, so a trip cut off by a power loss still gets its score. */
+    fun serialize(): String = listOf(totalS, idleS, highRpmS, coldHighRpmS, hardAccelS, wastedBrakes).joinToString(",")
+
+    fun restore(s: String?) {
+        val p = s?.split(',')?.takeIf { it.size == 6 } ?: return
+        try {
+            totalS = p[0].toDouble(); idleS = p[1].toDouble(); highRpmS = p[2].toDouble()
+            coldHighRpmS = p[3].toDouble(); hardAccelS = p[4].toDouble(); wastedBrakes = p[5].toInt()
+        } catch (e: NumberFormatException) {
+            reset()
+        }
     }
 
     fun update(dtS: Double, rpm: Double?, speedKmh: Double?, coolant: Double?) {

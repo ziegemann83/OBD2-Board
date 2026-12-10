@@ -130,6 +130,8 @@ class MainActivity : Activity(), EngineListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Full colour depth, so gradients do not show steps (banding)
+        window.setFormat(android.graphics.PixelFormat.RGBA_8888)
         engine = Engine.get(this)
         tone = try {
             ToneGenerator(AudioManager.STREAM_NOTIFICATION, 90)
@@ -167,6 +169,8 @@ class MainActivity : Activity(), EngineListener {
         updateTrip()
         onSettingsChanged()
         engine.pendingVehicle?.let { askVehicle(it) }
+        // Trip cut off by the OttoScreen losing power: show it now
+        engine.takeRestoredSummary()?.let { s -> root.post { showSummary(s) } }
         autoCheckUpdate()
     }
 
@@ -2010,18 +2014,11 @@ class MainActivity : Activity(), EngineListener {
         engine.recorder.flush()
         val files = engine.recorder.list().filter { !it.name.contains("demo") }
         Thread {
-            val grid = HeatGrid()
-            files.forEach { f ->
-                Recorder.read(f).forEach { row ->
-                    val c = row.per100()
-                    if (row.lat != null && row.lng != null && c != null) grid.add(row.lat, row.lng, c)
-                }
-            }
-            val cells = grid.cells()
+            val tracks = files.map { Tracks.simplify(Recorder.read(it)) }.filter { it.size >= 2 }
             runOnUiThread {
-                map.cells = cells
-                info.text = if (cells.isEmpty()) "Noch zu wenige Fahrten mit GPS."
-                else "${files.size} Fahrten · Farbe = Ø Verbrauch (grün sparsam, rot viel). Verschieben mit dem Finger, zoomen mit zwei Fingern oder +/−."
+                map.tracks = tracks
+                info.text = if (tracks.isEmpty()) "Noch keine Fahrten mit GPS."
+                else "${tracks.size} Fahrten · Linienfarbe = Verbrauch (grün sparsam, rot viel). Verschieben mit dem Finger, zoomen mit zwei Fingern oder +/−."
             }
         }.start()
     }

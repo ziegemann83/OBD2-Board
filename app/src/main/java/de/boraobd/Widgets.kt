@@ -25,6 +25,19 @@ object Theme {
         per100 < 10.0 -> AMBER
         else -> RED
     }
+
+    private fun mix(a: Int, b: Int, t: Double): Int {
+        val f = t.coerceIn(0.0, 1.0)
+        fun ch(x: Int, y: Int) = (x + (y - x) * f).toInt()
+        return Color.rgb(ch(Color.red(a), Color.red(b)), ch(Color.green(a), Color.green(b)), ch(Color.blue(a), Color.blue(b)))
+    }
+
+    /** Smooth colour for maps and charts: green up to 5, amber at 8, red from 12 l/100 km. */
+    fun smooth(per100: Double): Int = when {
+        per100 <= 5.0 -> GREEN
+        per100 <= 8.0 -> mix(GREEN, AMBER, (per100 - 5.0) / 3.0)
+        else -> mix(AMBER, RED, (per100 - 8.0) / 4.0)
+    }
 }
 
 /** 20 segments; lit segments take the zone color (l/100 km) or grey (l/h). */
@@ -98,7 +111,10 @@ class GraphView(context: Context, private val data: GraphData) : View(context) {
         strokeWidth = 2.5f * resources.displayMetrics.density
         strokeJoin = Paint.Join.ROUND
     }
-    private val band = Paint()
+    private val band = Paint(Paint.DITHER_FLAG)
+    private val area = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
+    private val fillPath = Path()
+    private var shaderH = -1
     private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Theme.MUTED
         textSize = 11f * resources.displayMetrics.scaledDensity
@@ -112,12 +128,24 @@ class GraphView(context: Context, private val data: GraphData) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
-        band.color = Color.argb(18, 52, 211, 153)
-        canvas.drawRect(0f, y(6.5), w, height.toFloat(), band)
-        band.color = Color.argb(18, 251, 191, 36)
-        canvas.drawRect(0f, y(10.0), w, y(6.5), band)
-        band.color = Color.argb(13, 248, 113, 113)
-        canvas.drawRect(0f, 0f, w, y(10.0), band)
+        if (shaderH != height && height > 0) {
+            // One smooth vertical gradient green → amber → red instead of three hard bands
+            shaderH = height
+            val stops = floatArrayOf(y(12.0) / height, y(8.0) / height, y(5.0) / height)
+            fun grad(alpha: Int) = android.graphics.LinearGradient(
+                0f, 0f, 0f, height.toFloat(),
+                intArrayOf(
+                    Theme.RED and 0x00FFFFFF or (alpha shl 24),
+                    Theme.AMBER and 0x00FFFFFF or (alpha shl 24),
+                    Theme.GREEN and 0x00FFFFFF or (alpha shl 24),
+                ),
+                stops, android.graphics.Shader.TileMode.CLAMP,
+            )
+            band.shader = grad(14)
+            area.shader = grad(40)
+            line.shader = grad(255)
+        }
+        canvas.drawRect(0f, 0f, w, height.toFloat(), band)
         canvas.drawText("LETZTE 5 MIN", w - label.measureText("LETZTE 5 MIN") - 8f, label.textSize + 4f, label)
 
         path.reset()
@@ -133,6 +161,30 @@ class GraphView(context: Context, private val data: GraphData) : View(context) {
             if (penDown) path.lineTo(x, y(v)) else path.moveTo(x, y(v))
             penDown = true
         }
+        // Soft fill under the curve, closed segment by segment along the bottom edge
+        fillPath.reset()
+        var start = -1f
+        var lastX = 0f
+        for (i in 0 until n) {
+            val v = data.values[(data.head + i) % n]
+            val x = i / (n - 1f) * w
+            if (v.isNaN()) {
+                if (start >= 0) {
+                    fillPath.lineTo(lastX, height.toFloat()); fillPath.close(); start = -1f
+                }
+                continue
+            }
+            if (start < 0) {
+                start = x
+                fillPath.moveTo(x, height.toFloat())
+            }
+            fillPath.lineTo(x, y(v))
+            lastX = x
+        }
+        if (start >= 0) {
+            fillPath.lineTo(lastX, height.toFloat()); fillPath.close()
+        }
+        canvas.drawPath(fillPath, area)
         canvas.drawPath(path, line)
     }
 }

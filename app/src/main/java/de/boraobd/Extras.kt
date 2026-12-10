@@ -13,6 +13,7 @@ class DiagLog(private val maxLines: Int = 5000) {
     private var file: java.io.File? = null
     private var writer: java.io.Writer? = null
     private var unflushed = 0
+    private var lastFlushMs = 0L
 
     /**
      * Also appends every line to [f], so the log survives the OttoScreen losing power.
@@ -41,7 +42,8 @@ class DiagLog(private val maxLines: Int = 5000) {
         writer?.let {
             try {
                 it.write(stamp.format(Date(nowMs)) + "  " + text + "\n")
-                if (++unflushed >= 20) flush()
+                // Flush often: the OttoScreen may lose power at any moment
+                if (++unflushed >= 20 || nowMs - lastFlushMs > 3000) flush()
             } catch (e: Exception) {
                 writer = null
             }
@@ -56,6 +58,7 @@ class DiagLog(private val maxLines: Int = 5000) {
         } catch (e: Exception) {
         }
         unflushed = 0
+        lastFlushMs = System.currentTimeMillis()
         return file
     }
 

@@ -24,6 +24,7 @@ import kotlin.math.floor
 
 /** OpenStreetMap tiles with a file cache in cacheDir/tiles (same cache as the trip map). */
 class OsmTiles(context: Context, private val onLoaded: () -> Unit) {
+    private val tilePaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
     private val tiles = HashMap<String, Bitmap?>()
     private val pending = HashSet<String>()
     private val main = Handler(Looper.getMainLooper())
@@ -86,21 +87,32 @@ class OsmTiles(context: Context, private val onLoaded: () -> Unit) {
             val bmp = get(z, x, ty) ?: continue
             val l = (tx * MapMath.TILE - ox).toFloat()
             val t = (ty * MapMath.TILE - oy).toFloat()
-            canvas.drawBitmap(bmp, null, RectF(l, t, l + MapMath.TILE, t + MapMath.TILE), null)
+            canvas.drawBitmap(bmp, null, RectF(l, t, l + MapMath.TILE, t + MapMath.TILE), tilePaint)
         }
     }
 }
 
-/** Where you use a lot of fuel: grid cells coloured by average consumption. Drag to move, pinch to zoom. */
+/** Where you use a lot of fuel: every driven track, coloured by consumption. Drag to move, pinch to zoom. */
 class HeatMapView(context: Context) : View(context) {
-    var cells: List<HeatCell> = emptyList()
+    var tracks: List<List<TrackPoint>> = emptyList()
         set(v) {
             field = v
             fitted = false
             invalidate()
         }
-    var cellLat = 0.0015
-    var cellLng = 0.0025
+    private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.argb(170, 20, 22, 28)
+        strokeWidth = 7f * resources.displayMetrics.density
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val seg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 4.5f * resources.displayMetrics.density
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val outlinePath = Path()
 
     private val d = resources.displayMetrics.density
     private val osm = OsmTiles(context) { invalidate() }
@@ -111,7 +123,6 @@ class HeatMapView(context: Context) : View(context) {
     private var lastX = 0f
     private var lastY = 0f
     private var scaleAcc = 1f
-    private val fill = Paint()
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(60, 60, 60)
         textSize = 10f * d
@@ -178,15 +189,16 @@ class HeatMapView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(Color.rgb(30, 33, 40))
-        if (cells.isEmpty()) {
+        val all = tracks.flatten()
+        if (all.isEmpty()) {
             canvas.drawText("Noch zu wenige Fahrten mit GPS", 16 * d, height / 2f, muted)
             return
         }
         if (!fitted && width > 0) {
-            val minLat = cells.minOf { it.lat }
-            val maxLat = cells.maxOf { it.lat }
-            val minLng = cells.minOf { it.lng }
-            val maxLng = cells.maxOf { it.lng }
+            val minLat = all.minOf { it.lat }
+            val maxLat = all.maxOf { it.lat }
+            val minLng = all.minOf { it.lng }
+            val maxLng = all.maxOf { it.lng }
             z = MapMath.fitZoom(minLat, maxLat, minLng, maxLng, width, height)
             cx = (MapMath.lngToX(minLng, z) + MapMath.lngToX(maxLng, z)) / 2
             cy = (MapMath.latToY(minLat, z) + MapMath.latToY(maxLat, z)) / 2
@@ -195,15 +207,28 @@ class HeatMapView(context: Context) : View(context) {
         val ox = cx - width / 2.0
         val oy = cy - height / 2.0
         osm.draw(canvas, z, ox, oy, width, height)
-        for (c in cells) {
-            val l = (MapMath.lngToX(c.lng - cellLng / 2, z) - ox).toFloat()
-            val r = (MapMath.lngToX(c.lng + cellLng / 2, z) - ox).toFloat()
-            val t = (MapMath.latToY(c.lat + cellLat / 2, z) - oy).toFloat()
-            val b = (MapMath.latToY(c.lat - cellLat / 2, z) - oy).toFloat()
-            if (r < 0 || l > width || b < 0 || t > height) continue
-            val col = Theme.zone(c.avg)
-            fill.color = Color.argb(150, Color.red(col), Color.green(col), Color.blue(col))
-            canvas.drawRect(l, t, maxOf(r, l + 3 * d), maxOf(b, t + 3 * d), fill)
+        // Dark outline first, so the line stands out on the map
+        outlinePath.reset()
+        for (t in tracks) for (p in t) {
+            val x = (MapMath.lngToX(p.lng, z) - ox).toFloat()
+            val y = (MapMath.latToY(p.lat, z) - oy).toFloat()
+            if (p.newLine) outlinePath.moveTo(x, y) else outlinePath.lineTo(x, y)
+        }
+        canvas.drawPath(outlinePath, outline)
+        // Then each piece in its smoothed consumption colour
+        for (t in tracks) {
+            var px = 0f
+            var py = 0f
+            for (p in t) {
+                val x = (MapMath.lngToX(p.lng, z) - ox).toFloat()
+                val y = (MapMath.latToY(p.lat, z) - oy).toFloat()
+                if (!p.newLine) {
+                    seg.color = p.per100?.let { Theme.smooth(it) } ?: Color.rgb(140, 150, 165)
+                    canvas.drawLine(px, py, x, y, seg)
+                }
+                px = x
+                py = y
+            }
         }
         val attr = "© OpenStreetMap-Mitwirkende"
         val w = text.measureText(attr)

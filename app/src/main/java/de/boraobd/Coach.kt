@@ -673,3 +673,42 @@ object Coach {
     fun split(cost: Double, persons: Int): String =
         String.format(Locale.GERMANY, "%d Personen: je %.2f €", persons, cost / persons.coerceAtLeast(1))
 }
+
+// ---------- Driven tracks for the consumption map ----------
+
+/** One point of a drawn track; [newLine] starts a new line (GPS gap). */
+data class TrackPoint(val lat: Double, val lng: Double, val per100: Double?, val newLine: Boolean = false)
+
+object Tracks {
+    private fun meters(aLat: Double, aLng: Double, bLat: Double, bLng: Double): Double {
+        val x = Math.toRadians(bLng - aLng) * kotlin.math.cos(Math.toRadians((aLat + bLat) / 2))
+        val y = Math.toRadians(bLat - aLat)
+        return kotlin.math.sqrt(x * x + y * y) * 6_371_000.0
+    }
+
+    /**
+     * Thins a recording out to a point every [minMeters] and smooths the consumption
+     * over ±[window] samples, so the line changes colour gradually.
+     */
+    fun simplify(rows: List<RecRow>, minMeters: Double = 15.0, window: Int = 4, gapMs: Long = 30_000): List<TrackPoint> {
+        val gps = rows.filter { it.lat != null && it.lng != null }
+        if (gps.size < 2) return emptyList()
+        val raw = gps.map { it.per100() }
+        val smooth = gps.indices.map { i ->
+            if (raw[i] == null) null
+            else (maxOf(0, i - window)..minOf(gps.size - 1, i + window)).mapNotNull { raw[it] }.average()
+        }
+        val out = ArrayList<TrackPoint>()
+        var last: RecRow? = null
+        gps.forEachIndexed { i, r ->
+            val prev = last
+            val gap = prev != null && r.tMs - prev.tMs > gapMs
+            val far = prev == null || meters(prev.lat!!, prev.lng!!, r.lat!!, r.lng!!) >= minMeters
+            if (far || gap || i == gps.size - 1) {
+                out.add(TrackPoint(r.lat!!, r.lng!!, smooth[i], newLine = prev == null || gap))
+                last = r
+            }
+        }
+        return out
+    }
+}

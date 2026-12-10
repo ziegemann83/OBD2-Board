@@ -248,4 +248,29 @@ class CoachTest {
         assertTrue(e.wastedBrakes >= 5)
         assertTrue(e.hints().any { it.contains("vorausschauender") })
     }
+
+    private fun row(t: Long, lat: Double, lng: Double, lph: Double, speed: Double) =
+        RecRow(t, speed, 2000.0, 50.0, 90.0, 20.0, 14.0, lph, 20.0, 3, lat, lng)
+
+    @Test
+    fun tracksAreThinnedSmoothedAndSplitAtGaps() {
+        // 1 s apart, ~11 m per step north (0.0001° lat)
+        val rows = (0 until 20).map { row(it * 1000L, 52.0 + it * 0.0001, 10.0, if (it == 10) 30.0 else 3.0, 50.0) } +
+            row(100_000L, 52.01, 10.0, 3.0, 50.0) // after a 80 s GPS gap
+        val t = Tracks.simplify(rows)
+        assertTrue(t.size in 8..12) // every second point (>= 15 m)
+        assertTrue(t.first().newLine)
+        assertTrue(t.last().newLine) // gap starts a new line
+        // the spike at sample 10 (60 l/100) is spread out by the moving average
+        assertTrue(t.mapNotNull { it.per100 }.max() < 20.0)
+    }
+
+    @Test
+    fun ecoScoreSurvivesRestore() {
+        val a = EcoScore()
+        repeat(120) { a.update(1.0, 900.0, 0.0, 90.0) } // idling
+        val b = EcoScore()
+        b.restore(a.serialize())
+        assertEquals(a.score(), b.score())
+    }
 }

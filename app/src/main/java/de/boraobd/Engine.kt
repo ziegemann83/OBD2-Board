@@ -113,7 +113,15 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     private val smoothLph = Smoother()
     private var lastSampleMs = 0L
     private var lastGraphMs = 0L
-    private var samplesSinceSave = 0
+    private var lastSaveMs = 0L
+    /** Since when the ECU no longer answers (ignition off) or the adapter is gone. */
+    private var ecuSilentSinceMs: Long? = null
+    /** When the OttoScreen reported losing external power. */
+    private var powerLostMs: Long? = null
+    /** Summary of a trip that was cut off by a power loss, shown once when the screen opens. */
+    private var restoredSummary: TripSummary? = null
+
+    fun takeRestoredSummary(): TripSummary? = restoredSummary.also { restoredSummary = null }
     private var source: DataSource? = null
     private var perf: PerfRun? = null
     private var lambda: LambdaTest? = null
@@ -214,7 +222,17 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
 
     private val ticker = object : Runnable {
         override fun run() {
-            if (!isDemo) realTrip.checkTimeout(System.currentTimeMillis())?.let { tripFinished(it) }
+            if (!isDemo) {
+                val now = System.currentTimeMillis()
+                // Ignition off ends a trip much sooner than an engine merely switched off
+                val timeout = when {
+                    powerLostMs != null -> 15_000L
+                    ecuSilentSinceMs != null -> 45_000L
+                    else -> null
+                }
+                (if (timeout != null) realTrip.checkTimeout(now, timeout) else realTrip.checkTimeout(now))
+                    ?.let { tripFinished(it) }
+            }
             listeners.forEach { it.onTripChanged() }
             main.postDelayed(this, 5000)
         }
@@ -261,10 +279,15 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         diag.attach(File(ctx.filesDir, "diagnose.log"))
         diag.add("App gestartet")
         realTrip.checkTimeout(System.currentTimeMillis())?.let {
-            // The OttoScreen lost power before the trip could end: store it now and export its files.
-            store.append(it)
-            diag.add("Fahrt vom letzten Mal abgeschlossen: ${it.toCsv()}")
-            exportTripFiles(File(recorder.dir, Recordings.fileName(it.startMs)), it.startMs)
+            // The OttoScreen lost power before the trip could end: finish it now, with
+            // the counters saved during the drive, once the engine is fully set up.
+            val extras = prefs.getString("tripExtras", null)
+            main.post {
+                restoreTripExtras(extras)
+                diag.add("Fahrt vom letzten Mal nachträglich abgeschlossen")
+                tripFinished(it, File(recorder.dir, Recordings.fileName(it.startMs)))
+                restoredSummary = lastSummary?.takeIf { s -> s.record.km >= 0.5 }
+            }
         }
         main.postDelayed(ticker, 5000)
         main.postDelayed(priceRefresher, 3000)
@@ -324,6 +347,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     fun saveState() {
         prefs.edit()
             .putString("tripState", realTrip.saveState())
+            .putString("tripExtras", tripExtras())
             .putFloat("tankUsed", tank.usedL.toFloat())
             .putFloat("tankKm", tank.km.toFloat())
             .putBoolean("tankHasFill", tank.hasFill)
@@ -581,6 +605,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     override fun onStatus(text: String, connected: Boolean) {
         main.post {
             this.connected = connected
+            if (!connected && ecuSilentSinceMs == null) ecuSilentSinceMs = System.currentTimeMillis()
             setStatus(text, connected)
         }
     }
@@ -631,6 +656,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         val now = System.currentTimeMillis()
         val dt = if (lastSampleMs == 0L) 0.0 else (now - lastSampleMs) / 1000.0
         lastSampleMs = now
+        ecuSilentSinceMs = if (s.rpm == null) ecuSilentSinceMs ?: now else null
 
         perf?.let { a ->
             val speed = s.speedKmh
@@ -774,10 +800,11 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         lastLive = state
         listeners.forEach { it.onLive(state) }
 
-        if (++samplesSinceSave >= 40) {
+        // Save often: the OttoScreen may lose power the moment the key is pulled
+        if (now - lastSaveMs >= 5000) {
             recorder.flush()
             if (!isDemo) saveState()
-            samplesSinceSave = 0
+            lastSaveMs = now
         }
     }
 
@@ -796,7 +823,41 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         ghostBestPer100 = null
     }
 
-    private fun tripFinished(raw: TripRecord) {
+    /** Counters of the running trip that a power loss would otherwise wipe out. */
+    private fun tripExtras(): String = listOf(
+        thermostat.maxCoolant?.toString() ?: "", ltftSum, ltftN, stftSum, stftN, eco.serialize(),
+    ).joinToString("|")
+
+    private fun restoreTripExtras(s: String?) {
+        val p = s?.split('|')?.takeIf { it.size == 6 } ?: return
+        try {
+            thermostat.restoreMax(p[0].toDoubleOrNull())
+            ltftSum = p[1].toDouble(); ltftN = p[2].toInt()
+            stftSum = p[3].toDouble(); stftN = p[4].toInt()
+            eco.restore(p[5])
+        } catch (e: NumberFormatException) {
+        }
+    }
+
+    /**
+     * Android power events from the service. Saves everything at once and, when the
+     * OttoScreen loses power, ends the trip quickly instead of after two minutes.
+     */
+    fun onPowerEvent(action: String) {
+        diag.add("Gerät: $action")
+        when (action) {
+            android.content.Intent.ACTION_POWER_DISCONNECTED -> powerLostMs = System.currentTimeMillis()
+            android.content.Intent.ACTION_POWER_CONNECTED -> powerLostMs = null
+        }
+        if (!isDemo) {
+            if (action == android.content.Intent.ACTION_SHUTDOWN) realTrip.finish()?.let { tripFinished(it) }
+            saveState()
+        }
+        recorder.flush()
+        diag.flush()
+    }
+
+    private fun tripFinished(raw: TripRecord, recording: File? = null) {
         val r = raw.copy(
             maxCoolant = thermostat.maxCoolant?.toInt() ?: -1,
             eco = eco.score() ?: -1,
@@ -840,7 +901,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         eco.reset()
         idle.reset()
         ghost = null
-        val recFile = recorder.file
+        val recFile = recording ?: recorder.file
         recorder.stop()
         store.append(r)
         saveState()

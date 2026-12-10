@@ -131,7 +131,7 @@ class LineChart(context: Context) : View(context) {
             }
             val p = x(r.tMs) to y(v)
             prev?.let {
-                line.color = if (channel == Channel.CONSUMPTION) Theme.zone(v) else Theme.GREEN
+                line.color = if (channel == Channel.CONSUMPTION) Theme.smooth(v) else Theme.GREEN
                 canvas.drawLine(it.first, it.second, p.first, p.second, line)
             }
             prev = p
@@ -158,6 +158,7 @@ class LineChart(context: Context) : View(context) {
  * Without internet only the track is drawn.
  */
 class TrackMapView(context: Context) : View(context) {
+    private val tilePaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
     var rows: List<RecRow> = emptyList()
         set(v) {
             field = v.filter { it.lat != null && it.lng != null }
@@ -234,7 +235,7 @@ class TrackMapView(context: Context) : View(context) {
             val bmp = tile(z, x, ty) ?: continue
             val l = (tx * MapMath.TILE - ox).toFloat()
             val t = (ty * MapMath.TILE - oy).toFloat()
-            canvas.drawBitmap(bmp, null, RectF(l, t, l + MapMath.TILE, t + MapMath.TILE), null)
+            canvas.drawBitmap(bmp, null, RectF(l, t, l + MapMath.TILE, t + MapMath.TILE), tilePaint)
         }
 
         // track
@@ -242,12 +243,12 @@ class TrackMapView(context: Context) : View(context) {
         val path = Path()
         pts.forEachIndexed { i, p -> if (i == 0) path.moveTo(p.first, p.second) else path.lineTo(p.first, p.second) }
         canvas.drawPath(path, outline)
+        // Colour from a moving average over ±4 s, so the track changes colour smoothly
+        val per100 = rows.map { it.per100() }
         for (i in 1 until pts.size) {
-            val c = rows[i].per100()
-            seg.color = when {
-                c == null -> Color.rgb(140, 150, 165) // standing / no value
-                else -> Theme.zone(c)
-            }
+            val window = (maxOf(0, i - 4)..minOf(per100.size - 1, i + 4)).mapNotNull { per100[it] }
+            val c = if (per100[i] == null || window.isEmpty()) null else window.average()
+            seg.color = c?.let { Theme.smooth(it) } ?: Color.rgb(140, 150, 165) // standing / no value
             canvas.drawLine(pts[i - 1].first, pts[i - 1].second, pts[i].first, pts[i].second, seg)
         }
         dot.color = Theme.GREEN

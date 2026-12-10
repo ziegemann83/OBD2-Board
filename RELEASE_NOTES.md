@@ -1,6 +1,6 @@
-## OBD2 Board 0.9.1
+## OBD2 Board 0.9.2
 
-**Adapter verbinden ohne die Bluetooth-Einstellungen**
-- Neu: **Mehr → Adapter und System → OBD-Adapter wählen → „Adapter suchen“**. Die App sucht selbst nach klassischen Bluetooth- und Bluetooth-LE-Adapters, auch nach Geräten ohne Namen („Entferntes Gerät“).
-- Nicht gekoppelte Adapter verbindet die App zuerst **ohne Koppeln** (das können die meisten ELM327-Klone). Klappt das nicht, fragt Android nach der PIN (1234, 0000 oder 6789) und koppelt.
-- Hilft bei Autoradios wie der OttoScreen, deren Bluetooth-Einstellungen nur Handys koppeln.
+**Bessere Verbindung zum Motorsteuergerät (ältere VW, K-Leitung)**
+- Antwortet das Steuergerät bei der automatischen Protokollsuche nicht, probiert die App jetzt nacheinander ISO 9141-2, KWP2000 (5 Baud) und KWP2000 (schnell), danach dieselben ohne Keyword-Prüfung (ATKW0, hilft bei vielen älteren VW mit ELM327-Klonen) und zuletzt CAN.
+- Das Protokoll, das funktioniert, merkt sich die App und nimmt es beim nächsten Mal zuerst. Die Verbindung steht dann schneller.
+- Die Statuszeile zeigt, welches Protokoll gerade versucht wird. Im Diagnose-Protokoll steht die Antwort des Adapters zu jedem Versuch.

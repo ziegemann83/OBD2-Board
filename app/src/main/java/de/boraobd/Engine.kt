@@ -464,7 +464,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     fun startAdapter(): StartResult {
         if (adapterType == AdapterType.WIFI) {
             val host = wifiHost
-            startSource(ElmSource("WLAN $host", { WifiLink.open(ctx, host, diag) }, this, diag))
+            startSource(ElmSource("WLAN $host", { WifiLink.open(ctx, host, diag) }, this, diag, prefs.getString("protocol", null)))
             return StartResult.OK
         }
         if (!hasBtPermission()) {
@@ -488,8 +488,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             return StartResult.NO_DEVICE
         }
         startSource(
-            if (adapterType == AdapterType.BLE) ElmSource("BLE $address", { BleLink.open(ctx, bt, address, diag) }, this, diag)
-            else ElmSource(address, { ClassicLink.open(bt, address, diag) }, this, diag),
+            if (adapterType == AdapterType.BLE) ElmSource("BLE $address", { BleLink.open(ctx, bt, address, diag) }, this, diag, prefs.getString("protocol", null))
+            else ElmSource(address, { ClassicLink.open(bt, address, diag) }, this, diag, prefs.getString("protocol", null)),
         )
         return StartResult.OK
     }
@@ -602,6 +602,10 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
 
     override fun onAdapterCheck(result: AdapterCheck.Result) {
         main.post { listeners.forEach { it.onAdapterCheck(result) } }
+    }
+
+    override fun onProtocol(protocol: String) {
+        prefs.edit().putString("protocol", protocol).apply()
     }
 
     override fun onReadiness(result: Readiness?, error: String?) {

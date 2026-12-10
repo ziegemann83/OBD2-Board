@@ -23,6 +23,8 @@ interface ObdListener {
     fun onReadiness(result: Readiness?, error: String?)
     fun onVehicle(fingerprint: String)
     fun onAdapterCheck(result: AdapterCheck.Result)
+    /** The protocol that worked (e.g. "3" or "4/KW0"), to try it first next time. */
+    fun onProtocol(protocol: String) {}
 }
 
 /** Data source: real adapter or demo. Runs in its own thread. */
@@ -55,7 +57,51 @@ class ElmSource(
     private val open: () -> ElmLink,
     private val listener: ObdListener,
     private val log: DiagLog,
+    private val savedProtocol: String? = null,
 ) : DataSource("obd-elm") {
+
+    companion object {
+        private val NAMES = mapOf(
+            "0" to "automatisch", "3" to "ISO 9141-2", "4" to "KWP2000 (5 Baud)", "5" to "KWP2000 (schnell)",
+            "6" to "CAN 11 Bit", "8" to "CAN 29 Bit",
+        )
+
+        /** Order of attempts: the one that worked last time, auto, then the K-line protocols. */
+        fun attempts(saved: String?): List<String> {
+            val base = listOf("0", "3", "4", "5", "3/KW0", "4/KW0", "5/KW0", "6", "8")
+            return if (saved != null && saved in base) listOf(saved) + (base - saved) else base
+        }
+
+        fun label(p: String) = (NAMES[p.substringBefore('/')] ?: p) + if (p.endsWith("/KW0")) " ohne Keyword-Prüfung" else ""
+    }
+
+    /** Tries the protocols one after another until the engine ECU answers 0100. */
+    private fun findEcu(): IntArray {
+        for (p in attempts(savedProtocol)) {
+            if (!running) throw InterruptedException()
+            listener.onStatus("Suche Motorsteuergerät: ${label(p)} …", false)
+            try {
+                command("ATPC")
+            } catch (_: IOException) {
+            }
+            command(if (p.endsWith("/KW0")) "ATKW0" else "ATKW1")
+            command("ATSP" + p.substringBefore('/'))
+            val reply = try {
+                command("0100", if (p == "0") 20000 else 12000)
+            } catch (e: IOException) {
+                log.add("0100 mit ${label(p)}: ${e.message}")
+                continue
+            }
+            val bitmap = Elm.parsePidReply(reply, Pid.SUPPORTED_01_20)
+            if (bitmap != null) {
+                log.add("Steuergerät antwortet mit Protokoll ${label(p)}")
+                listener.onProtocol(p)
+                return bitmap
+            }
+            log.add("Keine Antwort mit ${label(p)}: ${DiagLog.clean(reply)}")
+        }
+        throw IOException("Motorsteuergerät antwortet nicht – Zündung an (besser Motor laufen lassen)?")
+    }
 
     private var socket: ElmLink? = null
 
@@ -225,12 +271,8 @@ class ElmSource(
         val id = command("ATZ", 5000)
         Thread.sleep(500)
         log.add("Adapter meldet: ${DiagLog.clean(id)}")
-        for (c in listOf("ATE0", "ATL0", "ATS0", "ATH0", "ATAT1", "ATSP0")) command(c)
-
-        listener.onStatus("Suche Motorsteuergerät (K-Leitung, dauert etwas) …", false)
-        val reply = command("0100", 20000)
-        val bitmap = Elm.parsePidReply(reply, Pid.SUPPORTED_01_20)
-            ?: throw IOException("Motorsteuergerät antwortet nicht (Zündung an?)")
+        for (c in listOf("ATE0", "ATL0", "ATS0", "ATH0", "ATAT1")) command(c)
+        val bitmap = findEcu()
         val supported = Elm.parseSupported(bitmap)
         try {
             log.add("Protokoll: ${DiagLog.clean(command("ATDP"))}")

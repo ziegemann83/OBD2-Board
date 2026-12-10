@@ -1,14 +1,13 @@
-# OBD2 Board 1.0.2
+# OBD2 Board 1.0.3
 
-**Behoben: Werte blieben minutenlang stehen**
+**Weniger Verbindungsabbrüche, schnelleres Neuverbinden**
 
-Das Diagnose-Protokoll der Testfahrt hat die Ursache gezeigt: Das Motorsteuergerät des Bora
-(K-Leitung, ISO 9141-2) bricht die Verbindung während der Fahrt ab und zu ab. Danach antwortete
-es nur noch mit „NO DATA“, und der Adapter baute die Verbindung nicht von selbst neu auf. Die App
-zeigte so lange die letzten Werte weiter an – bis zu 7 Minuten lang – und zählte mit diesen
-alten Werten Kilometer weiter.
-
-- Antwortet das Steuergerät zwei Runden lang nicht, baut die App die Verbindung zum Steuergerät
-  sofort neu auf (dauert etwa 3 Sekunden).
-- Alte Werte werden dabei verworfen, statt eingefroren angezeigt und mitgezählt zu werden.
-- Im Diagnose-Protokoll steht jeder Neuaufbau als „Bus wird neu initialisiert“.
+- **Ursache der Abbrüche während der Fahrt vermieden:** Laut Diagnose-Protokoll brach das
+  Steuergerät des Bora die Verbindung jedes Mal direkt nach der Abfrage der Motorkontrollleuchte ab
+  (3 von 22 Abfragen). Die App fragt die Kontrollleuchte jetzt nur noch beim Verbinden und bei
+  stehendem Motor ab. Ein neuer Fehler wird dadurch erst beim nächsten Halt mit Motor aus gemeldet;
+  „Fehler“ lesen geht jederzeit.
+- **Schneller neu verbinden:** Zwei „NO DATA“ hintereinander reichen jetzt, statt zwei ganzer
+  Abfragerunden. Die App erkennt einen Abbruch nach etwa 0,6 Sekunden und ist nach rund
+  3,5 Sekunden wieder verbunden. Schneller geht es bei diesem Steuergerät nicht: Der Verbindungsaufbau
+  über die K-Leitung dauert vom Protokoll her rund 3 Sekunden.

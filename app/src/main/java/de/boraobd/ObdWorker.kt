@@ -353,6 +353,7 @@ class ElmSource(
         var cycle = 0
         var failures = 0
         var deadRounds = 0
+        var milTried = false
         val connectedText = "Verbunden · Methode: " + if (airPid == Pid.MAF) "Luftmasse (MAF)" else "Saugrohrdruck (MAP)"
         while (running) {
             handleRequests(supported)
@@ -368,7 +369,10 @@ class ElmSource(
             var o2: Double? = null
             var answered = 0
             var noData = 0
+            var silentStreak = 0
             for (pid in pids) {
+                // Two NO DATA in a row: the ECU has dropped the session, don't waste the rest of the round
+                if (silentStreak >= 2) break
                 val raw = command("01" + Pid.hex(pid))
                 val data = Elm.parsePidReply(raw, pid)
                 val v = data?.let { if (pid == o2Pid) it.firstOrNull()?.div(200.0) else Elm.decode(pid, it) }
@@ -376,17 +380,20 @@ class ElmSource(
                     if (pid == o2Pid) o2 = v else values[pid] = v
                     failures = 0
                     answered++
+                    silentStreak = 0
                 } else if (isError(raw)) {
                     failures++
                 } else if (raw.contains("NO DATA")) {
                     noData++
+                    silentStreak++
                 }
             }
             if (failures > 6) throw IOException("Verbindung zum Steuergerät verloren")
             // K-line (ISO 9141) ECUs sometimes drop the session mid-drive: from then on every request
             // gets NO DATA and cheap ELM327 clones never re-initialise by themselves. Two silent rounds
             // in a row: forget the stale values (else the screen freezes on them) and wake the bus again.
-            if (answered == 0 && noData > 0) deadRounds++ else if (answered > 0) deadRounds = 0
+            if (silentStreak >= 2) deadRounds = 2
+            else if (answered == 0 && noData > 0) deadRounds++ else if (answered > 0) deadRounds = 0
             if (deadRounds >= 2) {
                 values.clear()
                 o2 = null
@@ -400,7 +407,10 @@ class ElmSource(
                 // cranking dip are caught; otherwise every 15th round.
                 val engineOff = (values[Pid.RPM] ?: 0.0) < 300
                 if (cycle % 15 == 0 || engineOff) voltage = Elm.parseVoltage(command("ATRV")) ?: voltage
-                if (cycle % 40 == 0 && Pid.MONITOR_STATUS in supported) {
+                // Mode 01 PID 01 (warning lamp) made the Bora's K-line ECU drop the session in 3 of 22
+                // requests while driving. So only ask right after connecting and while the engine is off.
+                if (Pid.MONITOR_STATUS in supported && deadRounds == 0 && (!milTried || (engineOff && cycle % 40 == 0))) {
+                    milTried = true
                     Elm.parsePidReply(command("0101"), Pid.MONITOR_STATUS)?.let { mil = Elm.parseMil(it) }
                 }
             }

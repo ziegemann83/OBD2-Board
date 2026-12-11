@@ -426,7 +426,9 @@ object ApiKeyFile {
 object BotTokenFile {
     private val TOKEN = Regex("\\b\\d{6,12}:[A-Za-z0-9_-]{30,40}\\b")
 
-    fun extract(text: String): String? = TOKEN.find(text)?.value
+    /** Also finds a token that an editor wrapped onto two lines. */
+    fun extract(text: String): String? =
+        TOKEN.find(text)?.value ?: TOKEN.find(text.replace(Regex("\\s+"), ""))?.value
 
     fun matches(fileName: String) = fileName.lowercase().startsWith("telegram")
 

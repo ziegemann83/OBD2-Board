@@ -212,6 +212,7 @@ class ExtrasTest {
         assertEquals(tok, BotTokenFile.extract(tok + "\n"))
         assertEquals(tok, BotTokenFile.extract("{\\rtf1\\ansi {\\fonttbl\\f0 Helvetica;}\\f0 " + tok + "}"))
         assertEquals(null, BotTokenFile.extract("kein token 1234:abc"))
+        assertEquals(tok, BotTokenFile.extract(tok.substring(0, 30) + "\r\n" + tok.substring(30)))
         assertTrue(BotTokenFile.matches("telegram.txt"))
         assertTrue(BotTokenFile.matches("Telegram-Bot.rtf"))
         assertFalse(BotTokenFile.matches("tankerkoenig.txt"))

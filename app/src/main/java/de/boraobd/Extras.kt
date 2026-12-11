@@ -422,3 +422,14 @@ object ApiKeyFile {
     fun masked(key: String) = "…" + key.takeLast(4)
 }
 
+/** Finds a Telegram bot token ("123456789:AA…") in any text, also inside RTF. */
+object BotTokenFile {
+    private val TOKEN = Regex("\\b\\d{6,12}:[A-Za-z0-9_-]{30,40}\\b")
+
+    fun extract(text: String): String? = TOKEN.find(text)?.value
+
+    fun matches(fileName: String) = fileName.lowercase().startsWith("telegram")
+
+    fun masked(token: String) = token.substringBefore(':') + ":…" + token.takeLast(3)
+}
+

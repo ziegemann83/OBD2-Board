@@ -1848,6 +1848,41 @@ class MainActivity : Activity(), EngineListener {
         label("Korrekturfaktor Verbrauch")
         val cal = number(String.format(Locale.US, "%.2f", engine.calc.calibration))
 
+        val tg = engine.telegram
+        label("Telegram (Fahrten und Warnungen aufs Handy)")
+        val tgStatus = TextView(this).apply {
+            setTextColor(Theme.MUTED)
+            text = telegramStatus()
+            box.addView(this)
+        }
+        val tgOn = check("Telegram-Nachrichten senden", tg.enabled)
+        box.addView(Button(this).apply {
+            text = "Bot-Token aus Ordner laden (Datei „telegram…“)"
+            isAllCaps = false
+            setOnClickListener {
+                toast("Lade …")
+                engine.loadTelegramFromFolder { msg ->
+                    tgOn.isChecked = tg.enabled
+                    tgStatus.text = telegramStatus()
+                    toast(msg)
+                }
+            }
+        })
+        box.addView(Button(this).apply {
+            text = "Chat verbinden (vorher /start an den Bot schreiben)"
+            isAllCaps = false
+            setOnClickListener {
+                engine.connectTelegram { msg ->
+                    tgOn.isChecked = tg.enabled
+                    tgStatus.text = telegramStatus()
+                    toast(msg)
+                }
+            }
+        })
+        val tgTrips = check("Zusammenfassung nach jeder Fahrt", tg.sendTrips)
+        val tgWarn = check("Warnungen, neue Fehler, Preisalarm", tg.sendWarnings)
+        val tgDiag = check("Diagnose-Protokoll nach jeder Fahrt (als Datei)", tg.sendDiag)
+
         AlertDialog.Builder(this)
             .setTitle("Einstellungen")
             .setView(ScrollView(this).apply { addView(box) })
@@ -1855,6 +1890,11 @@ class MainActivity : Activity(), EngineListener {
                 fun num(e: EditText) = e.text.toString().replace(',', '.').toDoubleOrNull()
                 engine.autoPrice = auto.isChecked
                 engine.apiKey = key.text.toString().trim()
+                tg.enabled = tgOn.isChecked && tg.token.isNotBlank()
+                tg.sendTrips = tgTrips.isChecked
+                tg.sendWarnings = tgWarn.isChecked
+                tg.sendDiag = tgDiag.isChecked
+                if (tg.ready) tg.flush()
                 engine.autostart = autostart.isChecked
                 engine.openOnBoot = openOnBoot.isChecked
                 engine.overlay = overlay.isChecked
@@ -2781,6 +2821,16 @@ class MainActivity : Activity(), EngineListener {
                 addView(content)
             }, lp(match, 0, 1f))
             addView(navRow(iconOnly = true), lp(match, wrap).apply { topMargin = dp(8) })
+        }
+    }
+
+    private fun telegramStatus(): String {
+        val tg = engine.telegram
+        val p = tg.pending()
+        return when {
+            tg.token.isBlank() -> "Noch kein Bot eingerichtet."
+            tg.chatId.isBlank() -> "Bot ${BotTokenFile.masked(tg.token)} – Chat noch nicht verbunden."
+            else -> "Bot ${BotTokenFile.masked(tg.token)} verbunden" + (if (p > 0) " · $p Nachricht(en) warten auf Internet" else "")
         }
     }
 }

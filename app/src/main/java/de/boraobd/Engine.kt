@@ -319,6 +319,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         override fun run() {
             refreshPrice()
             refreshWeather()
+            telegram.flush()
             main.postDelayed(this, PRICE_REFRESH_MS)
         }
     }
@@ -714,6 +715,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
                 if (fresh.isNotEmpty()) {
                     val t = fresh.joinToString(", ") { "$it ${DtcInfo.describe(it)}" }
                     diag.add("Neue Fehler: $t")
+                    telegramWarning("Neuer Fehler gespeichert: $t")
                     speak("Neuer Fehler gespeichert: ${fresh.joinToString(", ")}")
                 }
             }
@@ -914,7 +916,10 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             shiftLeds = leds,
             shiftFlash = flash,
         )
-        state.warning?.let { if (it.level != Level.INFO) speak(it.text) }
+        state.warning?.let {
+            if (it.level != Level.INFO) speak(it.text)
+            if (it.level == Level.ALARM) telegramWarning(it.text)
+        }
         lastLive = state
         listeners.forEach { it.onLive(state) }
 
@@ -1238,6 +1243,11 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     }
 
     private fun notify(id: Int, channel: String, channelName: String, title: String, text: String, intent: Intent?) {
+        if (channel == "trip") {
+            if (telegram.sendTrips && !isDemo) telegram.send("🚗 $title\n$text")
+        } else {
+            telegramWarning("$title – $text")
+        }
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(NotificationChannel(channel, channelName, NotificationManager.IMPORTANCE_DEFAULT))
@@ -1310,6 +1320,21 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
      * Runs in the background; the result goes to the diagnostic log and to [done].
      */
     fun exportTripFiles(recording: File?, startMs: Long, done: ((String?) -> Unit)? = null) {
+        if (done == null && telegram.sendDiag && telegram.ready && !isDemo) {
+            val f = diag.flush()
+            val h = diagHeader()
+            val n = java.text.SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.GERMANY).format(java.util.Date(startMs))
+            Thread {
+                telegram.sendFile("diagnose_$n.txt", "Diagnose-Protokoll der Fahrt $n") { out ->
+                    out.write(h.toByteArray())
+                    if (f != null && f.exists()) {
+                        val old = File(f.path + ".1")
+                        if (old.exists() && f.length() < 300_000) old.inputStream().use { it.copyTo(out) }
+                        f.inputStream().use { it.copyTo(out) }
+                    }
+                }
+            }.start()
+        }
         if (backupFolder() == null) {
             done?.invoke("Kein Ordner gewählt (⚙ → Automatische Sicherung)")
             return
@@ -1528,6 +1553,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             .setContentIntent(nav)
             .setAutoCancel(true)
             .build()
+        telegramWarning("Sprit günstig: $text")
         try {
             nm.notify(3, n)
         } catch (e: SecurityException) {
@@ -1620,41 +1646,46 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
      * folder, so it never has to be typed on the car screen. Runs in the background; [done] gets
      * a short message on the main thread.
      */
-    fun loadKeyFromFolder(done: ((String) -> Unit)? = null) {
-        val tree = backupFolder()
-        if (tree == null) {
-            done?.invoke("Erst unter „Automatische Sicherung“ einen Ordner wählen.")
-            return
+    /** Reads the first file in the backup folder whose name [matches]: (file name, text) or null. Blocking. */
+    private fun readFolderFile(matches: (String) -> Boolean): Pair<String, String>? {
+        val tree = backupFolder() ?: throw IllegalStateException("Erst unter „Automatische Sicherung“ einen Ordner wählen.")
+        val cr = ctx.contentResolver
+        val children = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(
+            tree, android.provider.DocumentsContract.getTreeDocumentId(tree),
+        )
+        cr.query(
+            children,
+            arrayOf(
+                android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            ),
+            null, null, null,
+        )?.use { c ->
+            while (c.moveToNext()) {
+                val name = c.getString(1) ?: continue
+                if (!matches(name)) continue
+                val doc = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
+                val text = cr.openInputStream(doc)?.use { String(it.readBytes().take(65536).toByteArray(), Charsets.ISO_8859_1) }
+                    ?: continue
+                return Pair(name, text)
+            }
         }
+        return null
+    }
+
+    /**
+     * Reads the Tankerkönig key from a file "tankerkoenig…" (txt, rtf, anything) in the backup
+     * folder, so it never has to be typed on the car screen. Runs in the background; [done] gets
+     * a short message on the main thread.
+     */
+    fun loadKeyFromFolder(done: ((String) -> Unit)? = null) {
         Thread {
             val msg = try {
-                val cr = ctx.contentResolver
-                val children = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(
-                    tree, android.provider.DocumentsContract.getTreeDocumentId(tree),
-                )
-                var found: String? = null
-                var fileName: String? = null
-                cr.query(
-                    children,
-                    arrayOf(
-                        android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                        android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                    ),
-                    null, null, null,
-                )?.use { c ->
-                    while (found == null && c.moveToNext()) {
-                        val name = c.getString(1) ?: continue
-                        if (!ApiKeyFile.matches(name)) continue
-                        val doc = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
-                        val text = cr.openInputStream(doc)?.use { String(it.readBytes().take(65536).toByteArray(), Charsets.ISO_8859_1) }
-                        fileName = name
-                        found = text?.let { ApiKeyFile.extract(it) }
-                    }
-                }
-                val key = found
+                val f = readFolderFile(ApiKeyFile::matches)
+                val key = f?.let { ApiKeyFile.extract(it.second) }
                 when {
-                    fileName == null -> "Keine Datei „tankerkoenig…“ im Ordner gefunden."
-                    key == null -> "In „$fileName“ steht kein gültiger Schlüssel (Form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)."
+                    f == null -> "Keine Datei „tankerkoenig…“ im Ordner gefunden."
+                    key == null -> "In „${f.first}“ steht kein gültiger Schlüssel (Form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)."
                     else -> {
                         main.post {
                             apiKey = key
@@ -1662,15 +1693,68 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
                             saveSettings()
                             refreshPrice()
                         }
-                        diag.add("Tankerkönig-Schlüssel aus „$fileName“ übernommen (${ApiKeyFile.masked(key)})")
-                        "Schlüssel ${ApiKeyFile.masked(key)} aus „$fileName“ übernommen."
+                        diag.add("Tankerkönig-Schlüssel aus „${f.first}“ übernommen (${ApiKeyFile.masked(key)})")
+                        "Schlüssel ${ApiKeyFile.masked(key)} aus „${f.first}“ übernommen."
                     }
                 }
             } catch (e: Exception) {
-                "Ordner nicht lesbar: ${e.message ?: e.javaClass.simpleName}"
+                e.message ?: e.javaClass.simpleName
             }
             if (done != null) main.post { done(msg) } else if (!msg.contains("übernommen")) diag.add("Schlüssel aus Ordner: $msg")
         }.start()
+    }
+
+    // ---------- Telegram ----------
+
+    val telegram = Telegram(prefs, ctx.filesDir, diag)
+    private val warnedAt = HashMap<String, Long>()
+
+    /** Reads the bot token from a file "telegram…" in the backup folder, then finds the chat. */
+    fun loadTelegramFromFolder(done: (String) -> Unit) {
+        Thread {
+            val msg = try {
+                val f = readFolderFile(BotTokenFile::matches)
+                val token = f?.let { BotTokenFile.extract(it.second) }
+                when {
+                    f == null -> "Keine Datei „telegram…“ im Ordner gefunden."
+                    token == null -> "In „${f.first}“ steht kein Bot-Token (Form 123456789:AA…)."
+                    else -> {
+                        telegram.token = token
+                        diag.add("Telegram-Token aus „${f.first}“ übernommen (${BotTokenFile.masked(token)})")
+                        "Bot-Token ${BotTokenFile.masked(token)} übernommen. " + connectTelegramBlocking()
+                    }
+                }
+            } catch (e: Exception) {
+                e.message ?: e.javaClass.simpleName
+            }
+            main.post { done(msg) }
+        }.start()
+    }
+
+    private fun connectTelegramBlocking(): String = try {
+        val name = telegram.detectChat()
+        telegram.enabled = true
+        telegram.send("✅ OBD2 Board ist verbunden. Hier kommen ab jetzt Fahrten und Warnungen an.")
+        "Chat mit $name verbunden – Testnachricht geschickt."
+    } catch (e: Exception) {
+        "Chat noch nicht gefunden: ${e.message}"
+    }
+
+    /** Finds the chat after the user wrote /start to the bot. */
+    fun connectTelegram(done: (String) -> Unit) {
+        Thread {
+            val msg = if (telegram.token.isBlank()) "Erst den Bot-Token eintragen oder aus dem Ordner laden." else connectTelegramBlocking()
+            main.post { done(msg) }
+        }.start()
+    }
+
+    /** A warning to Telegram, the same text at most every 30 minutes. */
+    private fun telegramWarning(text: String) {
+        if (!telegram.sendWarnings || isDemo) return
+        val now = System.currentTimeMillis()
+        if ((warnedAt[text] ?: 0L) > now - 30 * 60_000) return
+        warnedAt[text] = now
+        telegram.send("⚠️ ${PROFILES[profileIndex].name}: $text")
     }
 
     /** Fetches the stations nearby (also without automatic price, if a key is set). */

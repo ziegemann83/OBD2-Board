@@ -205,5 +205,16 @@ class ExtrasTest {
         assertFalse(ApiKeyFile.matches("diagnose_2026.txt"))
         assertEquals("…ef01", ApiKeyFile.masked(key))
     }
-}
 
+    @Test
+    fun botTokenIsFoundInPlainTextAndRtf() {
+        val tok = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1"
+        assertEquals(tok, BotTokenFile.extract(tok + "\n"))
+        assertEquals(tok, BotTokenFile.extract("{\\rtf1\\ansi {\\fonttbl\\f0 Helvetica;}\\f0 " + tok + "}"))
+        assertEquals(null, BotTokenFile.extract("kein token 1234:abc"))
+        assertTrue(BotTokenFile.matches("telegram.txt"))
+        assertTrue(BotTokenFile.matches("Telegram-Bot.rtf"))
+        assertFalse(BotTokenFile.matches("tankerkoenig.txt"))
+        assertEquals("123456789:…aw1", BotTokenFile.masked(tok))
+    }
+}

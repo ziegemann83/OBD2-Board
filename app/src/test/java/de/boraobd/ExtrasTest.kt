@@ -191,4 +191,19 @@ class ExtrasTest {
         assertEquals(1, f.readLines().size)
         dir.deleteRecursively()
     }
+
+    @Test
+    fun apiKeyIsFoundInPlainTextAndRtf() {
+        val key = "12345678-abcd-ef01-2345-6789abcdef01"
+        assertEquals(key, ApiKeyFile.extract("$key\n"))
+        val rtf = "{\\rtf1\\ansi\\ansicpg1252\\cocoartf2822\n{\\fonttbl\\f0\\fswiss\\fcharset0 Helvetica;}\n" +
+            "\\pard\\tx560\\pardirnatural\\partightenfactor0\n\\f0\\fs24 \\cf0 ${key.uppercase()}}"
+        assertEquals(key, ApiKeyFile.extract(rtf))
+        assertNull(ApiKeyFile.extract("kein Schlüssel hier 1234-5678"))
+        assertTrue(ApiKeyFile.matches("tankerkoenig.txt.rtf"))
+        assertTrue(ApiKeyFile.matches("Tankerkoenig.txt"))
+        assertFalse(ApiKeyFile.matches("diagnose_2026.txt"))
+        assertEquals("…ef01", ApiKeyFile.masked(key))
+    }
 }
+

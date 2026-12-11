@@ -1828,6 +1828,17 @@ class MainActivity : Activity(), EngineListener {
             setSingleLine(true)
             box.addView(this)
         }
+        box.addView(Button(this).apply {
+            text = "Schlüssel aus Ordner laden (Datei „tankerkoenig…“)"
+            isAllCaps = false
+            setOnClickListener {
+                engine.loadKeyFromFolder { msg ->
+                    key.setText(engine.apiKey)
+                    if (msg.contains("übernommen")) auto.isChecked = true
+                    toast(msg)
+                }
+            }
+        })
         label("Preisalarm: Benachrichtigung, wenn E5 in der Nähe höchstens so viel kostet (€/l, leer = aus)")
         val alarm = number(if (engine.alarmPrice > 0) String.format(Locale.US, "%.3f", engine.alarmPrice) else "")
         label("Spritpreis manuell / Ersatz (€/l)")

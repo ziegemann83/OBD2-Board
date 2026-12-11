@@ -405,3 +405,20 @@ object Versions {
         return false
     }
 }
+
+/** Finds a Tankerkönig API key (a UUID) in any text, also inside an RTF file from TextEdit or Word. */
+object ApiKeyFile {
+    private val UUID = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+    fun extract(text: String): String? = UUID.find(text)?.value?.lowercase()
+
+    /** Files the app looks at: anything starting with "tankerkoenig" or "tankerkönig", any extension. */
+    fun matches(fileName: String): Boolean {
+        val n = fileName.lowercase()
+        return n.startsWith("tankerkoenig") || n.startsWith("tankerkönig")
+    }
+
+    /** Shows only the end of a key, for messages. */
+    fun masked(key: String) = "…" + key.takeLast(4)
+}
+

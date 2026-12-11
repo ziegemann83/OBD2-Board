@@ -1613,8 +1613,72 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         return Pair(prefs.getFloat("lat", 0f).toDouble(), prefs.getFloat("lng", 0f).toDouble())
     }
 
+    private var keyFileTried = false
+
+    /**
+     * Reads the Tankerkönig key from a file "tankerkoenig…" (txt, rtf, anything) in the backup
+     * folder, so it never has to be typed on the car screen. Runs in the background; [done] gets
+     * a short message on the main thread.
+     */
+    fun loadKeyFromFolder(done: ((String) -> Unit)? = null) {
+        val tree = backupFolder()
+        if (tree == null) {
+            done?.invoke("Erst unter „Automatische Sicherung“ einen Ordner wählen.")
+            return
+        }
+        Thread {
+            val msg = try {
+                val cr = ctx.contentResolver
+                val children = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(
+                    tree, android.provider.DocumentsContract.getTreeDocumentId(tree),
+                )
+                var found: String? = null
+                var fileName: String? = null
+                cr.query(
+                    children,
+                    arrayOf(
+                        android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    ),
+                    null, null, null,
+                )?.use { c ->
+                    while (found == null && c.moveToNext()) {
+                        val name = c.getString(1) ?: continue
+                        if (!ApiKeyFile.matches(name)) continue
+                        val doc = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
+                        val text = cr.openInputStream(doc)?.use { String(it.readBytes().take(65536).toByteArray(), Charsets.ISO_8859_1) }
+                        fileName = name
+                        found = text?.let { ApiKeyFile.extract(it) }
+                    }
+                }
+                val key = found
+                when {
+                    fileName == null -> "Keine Datei „tankerkoenig…“ im Ordner gefunden."
+                    key == null -> "In „$fileName“ steht kein gültiger Schlüssel (Form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)."
+                    else -> {
+                        main.post {
+                            apiKey = key
+                            autoPrice = true
+                            saveSettings()
+                            refreshPrice()
+                        }
+                        diag.add("Tankerkönig-Schlüssel aus „$fileName“ übernommen (${ApiKeyFile.masked(key)})")
+                        "Schlüssel ${ApiKeyFile.masked(key)} aus „$fileName“ übernommen."
+                    }
+                }
+            } catch (e: Exception) {
+                "Ordner nicht lesbar: ${e.message ?: e.javaClass.simpleName}"
+            }
+            if (done != null) main.post { done(msg) } else if (!msg.contains("übernommen")) diag.add("Schlüssel aus Ordner: $msg")
+        }.start()
+    }
+
     /** Fetches the stations nearby (also without automatic price, if a key is set). */
     fun refreshPrice() {
+        if (apiKey.isBlank() && !keyFileTried && backupFolder() != null) {
+            keyFileTried = true
+            loadKeyFromFolder()
+        }
         if (!autoPrice && apiKey.isBlank()) return notifySettings()
         if (apiKey.isBlank()) {
             priceInfo = "kein Tankerkönig-Schlüssel"

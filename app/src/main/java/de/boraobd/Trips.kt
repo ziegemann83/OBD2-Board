@@ -146,6 +146,9 @@ class FuelTank(
         exact = false
     }
 
+    /** Rest in the tank entered by hand (e.g. "about 40 l left"). */
+    fun setRestLiters(liters: Double) = setLevel(liters / tankSizeL)
+
     companion object {
         /** Plausible consumption for the range: the logbook average after 50 km, else [default]. */
         fun fallback(totalKm: Double, totalLiters: Double, default: Double = 7.5): Double {

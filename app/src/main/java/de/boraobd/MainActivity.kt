@@ -1675,7 +1675,7 @@ class MainActivity : Activity(), EngineListener {
         AlertDialog.Builder(this)
             .setTitle("Vollgetankt")
             .setView(box)
-            .setNeutralButton("Nicht voll? Tanknadel") { _, _ -> showTankLevel() }
+            .setNeutralButton("Nicht voll? Restmenge") { _, _ -> showTankLevel() }
             .setPositiveButton("Speichern") { _, _ ->
                 val liters = input.text.toString().replace(',', '.').toDoubleOrNull()
                 if (liters == null || liters <= 0) {
@@ -1707,11 +1707,49 @@ class MainActivity : Activity(), EngineListener {
         val levels = listOf(
             "Reserve (Lampe an)" to 0.12, "¼" to 0.25, "½" to 0.5, "¾" to 0.75, "voll" to 1.0,
         )
+        val items = listOf("Restmenge in Litern eingeben …") + levels.map { it.first }
         AlertDialog.Builder(this)
-            .setTitle("Wo steht die Tanknadel?")
-            .setItems(levels.map { it.first }.toTypedArray()) { _, i ->
-                engine.setTankLevel(levels[i].second)
-                toast("Reichweite wird ab jetzt geschätzt. Genauer wird es nach dem nächsten Volltanken („Tanken“).")
+            .setTitle("Wie viel ist noch im Tank?")
+            .setItems(items.toTypedArray()) { _, i ->
+                if (i == 0) {
+                    showTankLiters()
+                } else {
+                    engine.setTankLevel(levels[i - 1].second)
+                    toast("Reichweite wird ab jetzt geschätzt. Genauer wird es nach dem nächsten Volltanken („Tanken“).")
+                }
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    /** Rest in the tank by hand, e.g. "about 40 l left". */
+    private fun showTankLiters() {
+        val size = engine.tank.tankSizeL
+        val input = EditText(this).apply {
+            hint = "z. B. 40"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            engine.tank.restL?.let { setText(fmt(it, 0)) }
+            selectAll()
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+            addView(TextView(this@MainActivity).apply {
+                text = "Ungefähr wie viele Liter sind noch drin? (Tank: ${fmt(size, 0)} l)"
+            })
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Restmenge im Tank")
+            .setView(box)
+            .setPositiveButton("Speichern") { _, _ ->
+                val l = input.text.toString().replace(',', '.').toDoubleOrNull()
+                if (l == null || l < 0 || l > size * 1.1) {
+                    toast("Bitte eine Literzahl zwischen 0 und ${fmt(size, 0)} eingeben")
+                    return@setPositiveButton
+                }
+                engine.setTankRest(l.coerceAtMost(size))
+                toast("${fmt(l, 0)} l im Tank – die Reichweite wird ab jetzt daraus berechnet")
             }
             .setNegativeButton("Abbrechen", null)
             .show()
@@ -2767,6 +2805,7 @@ class MainActivity : Activity(), EngineListener {
                 addView(rangeSub.detached(), lp(wrap, wrap).apply { bottomMargin = dp(2) })
             })
             addView(fuelBar.detached(), lp(match, dp(8)).apply { topMargin = dp(8) })
+            setOnClickListener { showTankLiters() }
         }
 
         val rightContent = LinearLayout(this).apply {

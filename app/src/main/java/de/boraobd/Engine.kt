@@ -1415,6 +1415,12 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         listeners.forEach { it.onTripChanged() }
     }
 
+    fun setTankRest(liters: Double) {
+        tank.setRestLiters(liters)
+        saveState()
+        listeners.forEach { it.onTripChanged() }
+    }
+
     /** Fill-up: returns the suggested calibration factor (or null). */
     fun refuel(liters: Double): Double? {
         val s = tank.refuel(liters, calc.calibration)

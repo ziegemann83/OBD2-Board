@@ -29,8 +29,43 @@ object Updater {
         "0"
     }
 
-    /** Network call: run on a background thread. Returns null when there is no newer version. */
-    fun check(ctx: Context): UpdateInfo? {
+    private const val PAGE = "https://github.com/ziegemann83/OBD2-Board/releases"
+
+    /**
+     * Network call: run on a background thread. Returns null when there is no newer version.
+     * If api.github.com cannot be reached (some hotspots fail to resolve it), the release page
+     * on github.com is asked instead: its redirect names the newest version.
+     */
+    fun check(ctx: Context): UpdateInfo? = try {
+        checkApi(ctx)
+    } catch (e: java.io.IOException) {
+        checkPage(ctx) ?: throw e
+    }
+
+    private fun checkPage(ctx: Context): UpdateInfo? {
+        val conn = URL("$PAGE/latest").openConnection() as HttpURLConnection
+        val tag = try {
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 15_000
+            conn.setRequestProperty("User-Agent", "OBD2-Board-App")
+            conn.responseCode
+            conn.getHeaderField("Location")?.substringAfterLast("/tag/", "")?.takeIf { it.isNotBlank() }
+        } catch (e: Exception) {
+            null
+        } finally {
+            conn.disconnect()
+        } ?: return null
+        if (!Versions.isNewer(tag, localVersion(ctx))) return null
+        return UpdateInfo(
+            version = tag.removePrefix("v"),
+            notes = "Die Änderungen stehen auf der Release-Seite.",
+            apkUrl = "$PAGE/download/$tag/$APK_NAME",
+            pageUrl = "$PAGE/tag/$tag",
+        )
+    }
+
+    private fun checkApi(ctx: Context): UpdateInfo? {
         val conn = URL(API).openConnection() as HttpURLConnection
         try {
             conn.connectTimeout = 10_000

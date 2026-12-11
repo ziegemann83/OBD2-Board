@@ -771,6 +771,7 @@ class MainActivity : Activity(), EngineListener {
                 "Motorgesundheit über Zeit" to { showHealth() },
                 "Fehler-Historie" to { showDtcHistory() },
                 "Wartung, Ölwechsel und HU" to { showMaintenance() },
+                "Teil getauscht (Messwerte neu lernen)" to { showPartReplaced() },
             ),
             "Fahrten und Auswertung" to listOf(
                 "Statistik und Budget" to { showStats() },
@@ -2958,6 +2959,34 @@ class MainActivity : Activity(), EngineListener {
             .setView(ScrollView(this).apply { addView(v) })
             .setPositiveButton("Fertig", null)
             .setOnDismissListener { engine.stopPhoneSetup() }
+            .show()
+    }
+
+    /** A part was replaced: the checks start learning from scratch for it. */
+    private fun showPartReplaced() {
+        val parts = ReplacedPart.values()
+        val history = engine.replacedParts()
+        val df = java.text.SimpleDateFormat("dd.MM.yyyy", Locale.GERMANY)
+        val msg = if (history.isEmpty()) "Noch nichts eingetragen."
+        else history.take(6).joinToString("\n") { "${df.format(java.util.Date(it.first))}: ${it.second} (${it.third} km)" }
+        AlertDialog.Builder(this)
+            .setTitle("Welches Teil wurde getauscht?")
+            .setItems(parts.map { it.label }.toTypedArray()) { _, i ->
+                val part = parts[i]
+                AlertDialog.Builder(this)
+                    .setTitle(part.label)
+                    .setMessage(
+                        "Die App verwirft die alten Messwerte dazu und lernt neu. " +
+                            "Der Tausch wird mit Datum und km-Stand vermerkt.\n\nBisher:\n$msg",
+                    )
+                    .setPositiveButton("Getauscht") { _, _ ->
+                        engine.partReplaced(part)
+                        toast("${part.label} eingetragen – Messwerte werden neu gelernt")
+                    }
+                    .setNegativeButton("Abbrechen", null)
+                    .show()
+            }
+            .setNegativeButton("Abbrechen", null)
             .show()
     }
 }

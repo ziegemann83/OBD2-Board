@@ -469,6 +469,41 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         listeners.forEach { it.onTripChanged() }
     }
 
+    /** A part was replaced: forget the old measurements for it and note it with date and km. */
+    fun partReplaced(part: ReplacedPart) {
+        val e = prefs.edit()
+        part.prefKeys.forEach { e.remove(it + profileIndex) }
+        val entry = "${System.currentTimeMillis()}|${part.label}|${odometer().toInt()}"
+        val old = prefs.getString("parts$profileIndex", "") ?: ""
+        e.putString("parts$profileIndex", (listOf(entry) + old.split('\n').filter { it.isNotBlank() }).take(30).joinToString("\n"))
+        e.apply()
+        when (part) {
+            ReplacedPart.COOLANT_SENSOR, ReplacedPart.THERMOSTAT -> {
+                thermostat.reset()
+                coolantCheck.reset()
+                fan.reset()
+            }
+            ReplacedPart.BATTERY -> battery.reset()
+            ReplacedPart.LAMBDA -> {}
+            ReplacedPart.IGNITION -> {
+                misfire.reset()
+                idle.reset()
+                val m = maintenance()
+                m.items.firstOrNull { it.id == "spark" }?.lastDoneKm = odometer()
+                saveMaintenance(m)
+            }
+        }
+        diag.add("Teil getauscht: ${part.label} bei ${odometer().toInt()} km – alte Messwerte dazu verworfen")
+        listeners.forEach { it.onTripChanged() }
+    }
+
+    /** Replaced parts, newest first: (time, name, km). */
+    fun replacedParts(): List<Triple<Long, String, Int>> =
+        (prefs.getString("parts$profileIndex", "") ?: "").split('\n').mapNotNull { l ->
+            val p = l.split('|')
+            if (p.size == 3) Triple(p[0].toLongOrNull() ?: return@mapNotNull null, p[1], p[2].toIntOrNull() ?: 0) else null
+        }
+
     fun maintenance(): Maintenance = Maintenance.deserialize(prefs.getString("maint$profileIndex", null))
 
     fun saveMaintenance(m: Maintenance) {
@@ -1892,3 +1927,13 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         }
     }
 }
+
+/** Parts whose replacement makes the app forget its old measurements. */
+enum class ReplacedPart(val label: String, val prefKeys: List<String>) {
+    COOLANT_SENSOR("Temperaturgeber (G62)", listOf("checkG62", "checkThermo", "checkFan")),
+    THERMOSTAT("Thermostat", listOf("checkThermo", "checkG62", "checkFan")),
+    BATTERY("Batterie", listOf("checkBatt")),
+    LAMBDA("Lambdasonde", listOf("checkLambda")),
+    IGNITION("Zündkerzen / Zündspule", listOf("misfire", "checkIdle")),
+}
+

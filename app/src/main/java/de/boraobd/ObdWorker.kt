@@ -84,8 +84,18 @@ class ElmSource(
 
     /** Tries the protocols one after another until the engine ECU answers 0100. */
     private fun findEcu(): IntArray {
-        for (p in attempts(savedProtocol)) {
+        // After an app restart the ECU may still hold the old K-line session for a few
+        // seconds: the known protocol is tried a second time after a short wait before
+        // going through all the others.
+        val list = attempts(savedProtocol).toMutableList()
+        savedProtocol?.takeIf { it != "0" && list.firstOrNull() == it }?.let { list.add(1, "$it#retry") }
+        for (entry in list) {
             if (!running) throw InterruptedException()
+            val p = entry.substringBefore('#')
+            if (entry.endsWith("#retry")) {
+                log.add("Bekanntes Protokoll ${label(p)} in 3 s noch einmal")
+                Thread.sleep(3000)
+            }
             listener.onStatus("Suche Motorsteuergerät: ${label(p)} …", false)
             try {
                 command("ATPC")

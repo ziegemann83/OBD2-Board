@@ -435,3 +435,83 @@ object BotTokenFile {
     fun masked(token: String) = token.substringBefore(':') + ":…" + token.takeLast(3)
 }
 
+
+/**
+ * Shrinks the diagnostic log for export: only lines from [fromMs] on, and of the routine
+ * mode-01 polls only the first answer per PID every 10 s plus a summary line per minute.
+ * Everything else (AT commands, NO DATA, errors, messages) is kept as it is.
+ */
+object DiagCompact {
+    private val TS = Regex("^(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3})  (.*)$")
+
+    fun compact(lines: Sequence<String>, fromMs: Long): List<String> {
+        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.GERMANY)
+        val out = ArrayList<String>()
+        var inRange = false
+        var pending: Pair<String, Long>? = null // request line, time
+        var pendingPid = ""
+        val lastKept = HashMap<String, Long>()
+        var minute = ""
+        var okCount = 0
+        var okTimeSum = 0L
+        var dropped = 0
+        fun flushMinute() {
+            if (okCount > 0) {
+                out += "$minute       · $okCount Abfragen ok, Ø " +
+                    String.format(java.util.Locale.GERMANY, "%.2f", okTimeSum / 1000.0 / okCount) + " s" +
+                    (if (dropped > 0) " ($dropped Routinezeilen ausgelassen)" else "")
+            }
+            okCount = 0
+            okTimeSum = 0
+            dropped = 0
+        }
+        for (line in lines) {
+            val m = TS.find(line)
+            if (m == null) {
+                if (inRange) out += line
+                continue
+            }
+            val t = try { fmt.parse(m.groupValues[1])?.time ?: continue } catch (e: Exception) { continue }
+            if (t < fromMs) continue
+            inRange = true
+            val text = m.groupValues[2]
+            val min = m.groupValues[1].substring(0, 16)
+            if (min != minute) {
+                flushMinute()
+                minute = min
+            }
+            if (text.startsWith("→ 01") && text.length == 6) {
+                pending?.let { out += it.first }
+                pending = line to t
+                pendingPid = text.substring(4)
+                continue
+            }
+            val req = pending
+            if (req != null && text.startsWith("← ")) {
+                pending = null
+                val answer = text.substring(2).replace(" ", "")
+                if (answer.startsWith("41" + pendingPid, ignoreCase = true)) {
+                    okCount++
+                    okTimeSum += t - req.second
+                    if (t - (lastKept[pendingPid] ?: 0L) >= 10_000) {
+                        lastKept[pendingPid] = t
+                        out += req.first
+                        out += line
+                    } else {
+                        dropped += 2
+                    }
+                    continue
+                }
+                out += req.first
+                out += line
+                continue
+            }
+            req?.let { out += it.first }
+            pending = null
+            out += line
+        }
+        pending?.let { out += it.first }
+        flushMinute()
+        return out
+    }
+}

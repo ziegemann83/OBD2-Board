@@ -1319,7 +1319,22 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
      * Copies the diagnostic log (and the recording, if any) into the backup folder.
      * Runs in the background; the result goes to the diagnostic log and to [done].
      */
+    /** Writes the compact log from [fromMs] on (current and previous log file). Blocking. */
+    private fun writeCompactLog(out: java.io.OutputStream, logFile: File?, fromMs: Long) {
+        if (logFile == null || !logFile.exists()) {
+            out.write(diag.snapshot().joinToString("\n").toByteArray())
+            return
+        }
+        val old = File(logFile.path + ".1")
+        val lines = (if (old.exists()) old.readLines() else emptyList()) + logFile.readLines()
+        val w = out.bufferedWriter()
+        DiagCompact.compact(lines.asSequence(), fromMs).forEach { w.write(it); w.write("\n") }
+        w.flush()
+    }
+
     fun exportTripFiles(recording: File?, startMs: Long, done: ((String?) -> Unit)? = null) {
+        // Trip export: the trip plus 2 min before (connecting). By hand: the last 6 hours.
+        val fromMs = if (done == null) startMs - 2 * 60_000 else System.currentTimeMillis() - 6 * 3_600_000L
         if (done == null && telegram.sendDiag && telegram.ready && !isDemo) {
             val f = diag.flush()
             val h = diagHeader()
@@ -1327,11 +1342,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             Thread {
                 telegram.sendFile("diagnose_$n.txt", "Diagnose-Protokoll der Fahrt $n") { out ->
                     out.write(h.toByteArray())
-                    if (f != null && f.exists()) {
-                        val old = File(f.path + ".1")
-                        if (old.exists() && f.length() < 300_000) old.inputStream().use { it.copyTo(out) }
-                        f.inputStream().use { it.copyTo(out) }
-                    }
+                    writeCompactLog(out, f, fromMs)
                 }
             }.start()
         }
@@ -1347,14 +1358,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             val error = try {
                 writeToFolder("diagnose_$name.txt", "text/plain") { out ->
                     out.write(header.toByteArray())
-                    if (logFile != null && logFile.exists()) {
-                        // A freshly rotated log is short: include the previous file too.
-                        val old = File(logFile.path + ".1")
-                        if (old.exists() && logFile.length() < 300_000) old.inputStream().use { it.copyTo(out) }
-                        logFile.inputStream().use { it.copyTo(out) }
-                    } else {
-                        out.write(diag.snapshot().joinToString("\n").toByteArray())
-                    }
+                    writeCompactLog(out, logFile, fromMs)
                 }
                 if (recording != null && recording.exists() && recording.length() > 0) {
                     writeToFolder("fahrt_$name.csv", "text/csv") { out -> recording.inputStream().use { it.copyTo(out) } }

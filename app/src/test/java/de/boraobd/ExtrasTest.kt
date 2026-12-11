@@ -218,4 +218,27 @@ class ExtrasTest {
         assertFalse(BotTokenFile.matches("tankerkoenig.txt"))
         assertEquals("123456789:…aw1", BotTokenFile.masked(tok))
     }
+
+    @Test
+    fun diagLogIsCompactedButKeepsProblems() {
+        val lines = ArrayList<String>()
+        lines += "2026-12-11 06:50:00.000  vorher, wird weggelassen"
+        lines += "2026-12-11 07:00:00.000  App gestartet"
+        for (i in 0 until 50) {
+            val s = String.format(Locale.US, "%02d.%03d", i / 5, (i % 5) * 200)
+            lines += "2026-12-11 07:00:$s  → 010C"
+            lines += "2026-12-11 07:00:$s  ← 410C1A2B"
+        }
+        lines += "2026-12-11 07:00:30.000  → 0105"
+        lines += "2026-12-11 07:00:30.200  ← NO DATA"
+        lines += "2026-12-11 07:01:00.000  FEHLER: IOException"
+        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.GERMANY)
+        val out = DiagCompact.compact(lines.asSequence(), fmt.parse("2026-12-11 06:59:00.000")!!.time)
+        assertFalse(out.any { it.contains("vorher") })
+        assertTrue(out.contains("2026-12-11 07:00:30.200  ← NO DATA"))
+        assertTrue(out.any { it.contains("FEHLER") })
+        assertEquals(1, out.count { it.endsWith("← 410C1A2B") })
+        assertTrue(out.any { it.contains("50 Abfragen ok") })
+    }
 }
+

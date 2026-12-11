@@ -213,15 +213,25 @@ class BleLink private constructor(private val log: DiagLog) : ElmLink {
         val g = if (Build.VERSION.SDK_INT >= 23) device.connectGatt(ctx, false, callback, BluetoothDevice.TRANSPORT_LE)
         else device.connectGatt(ctx, false, callback)
         gatt = g
-        if (!connected.tryAcquire(12, TimeUnit.SECONDS) || closed) {
+        if (!connected.tryAcquire(8, TimeUnit.SECONDS) || closed) {
             close()
             throw IOException("BLE-Adapter nicht erreichbar (Zündung an?)")
         }
         log.add("BLE verbunden")
+        // Many adapters miss the first service discovery right after connecting: wait, retry once.
+        Thread.sleep(600)
         g.discoverServices()
-        if (!discovered.tryAcquire(10, TimeUnit.SECONDS) || closed) {
+        if (!discovered.tryAcquire(6, TimeUnit.SECONDS) && !closed) {
+            log.add("BLE: Dienste beim ersten Versuch nicht gefunden – neuer Versuch")
+            g.discoverServices()
+            if (!discovered.tryAcquire(6, TimeUnit.SECONDS)) {
+                close()
+                throw IOException("BLE: Dienste nicht gefunden")
+            }
+        }
+        if (closed) {
             close()
-            throw IOException("BLE: Dienste nicht gefunden")
+            throw IOException("BLE getrennt")
         }
         val (notify, write) = pickCharacteristics(g) ?: run {
             close()

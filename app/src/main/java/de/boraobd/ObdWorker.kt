@@ -122,7 +122,10 @@ class ElmSource(
 
     override fun run() {
         log.add("Start, Adapter $describe")
+        var failures = 0
+        var lastError = ""
         while (running) {
+            val sessionStart = System.currentTimeMillis()
             lastActivityMs = System.currentTimeMillis()
             try {
                 session()
@@ -131,12 +134,23 @@ class ElmSource(
             } catch (e: Exception) {
                 if (!running) break
                 log.add("FEHLER: ${e.javaClass.simpleName}: ${e.message} / ${e.cause?.message ?: ""}")
-                listener.onStatus("${e.message ?: e.javaClass.simpleName} – neuer Versuch in 5 s", false)
+                // A session that ran for a while was a real connection: start counting afresh.
+                if (System.currentTimeMillis() - sessionStart > 60_000) failures = 0
+                failures++
+                lastError = e.message ?: e.javaClass.simpleName
             } finally {
                 closeSocket()
             }
+            // Right after "ignition on" the adapter needs a few seconds: try quickly at first,
+            // then calm down so a parked car does not keep Bluetooth busy.
+            val waitMs = when {
+                failures <= 20 -> 2000L
+                failures <= 60 -> 5000L
+                else -> 15000L
+            }
+            if (failures > 0) listener.onStatus("$lastError – neuer Versuch in ${waitMs / 1000} s", false)
             try {
-                Thread.sleep(5000)
+                Thread.sleep(waitMs)
             } catch (e: InterruptedException) {
                 break
             }

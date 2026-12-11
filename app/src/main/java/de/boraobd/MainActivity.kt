@@ -1758,9 +1758,18 @@ class MainActivity : Activity(), EngineListener {
     // ---------- Settings ----------
 
     private fun showSettings() {
-        val box = LinearLayout(this).apply {
+        // One page per group; tabs on top switch between them (all fields stay alive for saving).
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(8), dp(24), 0)
+            setPadding(dp(24), 0, dp(24), 0)
+        }
+        val pages = ArrayList<Pair<String, LinearLayout>>()
+        var box = root
+        fun section(name: String) {
+            val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            pages += name to page
+            root.addView(page)
+            box = page
         }
         fun label(t: String) = box.addView(TextView(this).apply {
             text = t
@@ -1777,6 +1786,7 @@ class MainActivity : Activity(), EngineListener {
             box.addView(this)
         }
 
+        section("Fahrzeug")
         label("Fahrzeug (wird nach der ersten Zuordnung automatisch erkannt)")
         val group = RadioGroup(this)
         PROFILES.forEachIndexed { i, p ->
@@ -1788,6 +1798,7 @@ class MainActivity : Activity(), EngineListener {
         group.check(1000 + engine.profileIndex)
         box.addView(group)
 
+        section("Allgemein")
         label("Hintergrund")
         val autostart = check("Beim Einschalten der OttoScreen automatisch verbinden", engine.autostart)
         val openOnBoot = check("Dabei auch die App öffnen (braucht „Über anderen Apps einblenden“)", engine.openOnBoot)
@@ -1826,6 +1837,7 @@ class MainActivity : Activity(), EngineListener {
         val budget = number(if (engine.budget > 0) engine.budget.toInt().toString() else "")
         label("Fahrzeuggewicht mit Fahrer in kg (für die Leistungsschätzung)")
         val mass = number(engine.massKg.toString())
+        section("Sicherung")
         label("Automatische Sicherung (täglich in einen Ordner, z. B. Google Drive oder USB)")
         val backupBtn = Button(this).apply {
             isAllCaps = false
@@ -1858,6 +1870,7 @@ class MainActivity : Activity(), EngineListener {
         )
         val autoUpdate = check("Täglich nach App-Updates suchen", engine.prefs.getBoolean("autoUpdate", true))
 
+        section("Sprit & Tank")
         label("Spritpreis")
         val auto = check("Automatisch (E5, Ø 7 Tage, Tankstellen im Umkreis von 10 km)", engine.autoPrice)
         label("Tankerkönig-API-Schlüssel (kostenlos auf creativecommons.tankerkoenig.de)")
@@ -1887,6 +1900,7 @@ class MainActivity : Activity(), EngineListener {
         val cal = number(String.format(Locale.US, "%.2f", engine.calc.calibration))
 
         val tg = engine.telegram
+        section("Telegram")
         label("Telegram (Fahrten und Warnungen aufs Handy)")
         val tgStatus = TextView(this).apply {
             setTextColor(Theme.MUTED)
@@ -1936,7 +1950,30 @@ class MainActivity : Activity(), EngineListener {
 
         AlertDialog.Builder(this)
             .setTitle("Einstellungen")
-            .setView(ScrollView(this).apply { addView(box) })
+            .setView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                val tabRow = LinearLayout(this@MainActivity).apply { setPadding(dp(16), dp(4), dp(16), dp(4)) }
+                val tabButtons = ArrayList<Button>()
+                fun show(i: Int) {
+                    pages.forEachIndexed { k, pg -> pg.second.visibility = if (k == i) View.VISIBLE else View.GONE }
+                    tabButtons.forEachIndexed { k, bt -> bt.alpha = if (k == i) 1f else 0.5f }
+                    engine.prefs.edit().putInt("settingsTab", i).apply()
+                }
+                pages.forEachIndexed { i, pg ->
+                    tabButtons += Button(this@MainActivity).apply {
+                        text = pg.first
+                        isAllCaps = false
+                        setOnClickListener { show(i) }
+                        tabRow.addView(this)
+                    }
+                }
+                addView(android.widget.HorizontalScrollView(this@MainActivity).apply {
+                    isHorizontalScrollBarEnabled = false
+                    addView(tabRow)
+                })
+                addView(ScrollView(this@MainActivity).apply { addView(root) })
+                show(engine.prefs.getInt("settingsTab", 0).coerceIn(0, pages.size - 1))
+            })
             .setPositiveButton("Speichern") { _, _ ->
                 fun num(e: EditText) = e.text.toString().replace(',', '.').toDoubleOrNull()
                 engine.autoPrice = auto.isChecked

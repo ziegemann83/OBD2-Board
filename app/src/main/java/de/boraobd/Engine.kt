@@ -1748,6 +1748,69 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         }.start()
     }
 
+    private var setupServer: SetupServer? = null
+
+    /**
+     * Starts the phone setup page (opened via QR code). Returns its address, or null without
+     * WLAN. [event] gets short messages on the main thread (key taken over, chat connected…).
+     */
+    fun startPhoneSetup(event: (String) -> Unit): String? {
+        stopPhoneSetup()
+        val srv = SetupServer { tg, key -> phoneSetup(tg, key) { msg -> main.post { event(msg) } } }
+        val url = try { srv.start() } catch (e: Exception) { diag.add("Einrichtungsseite: ${e.message}"); null }
+        if (url != null) setupServer = srv
+        return url
+    }
+
+    fun stopPhoneSetup() {
+        setupServer?.stop()
+        setupServer = null
+    }
+
+    /** Runs on the server thread; returns the HTML message for the phone. */
+    private fun phoneSetup(tg: String?, key: String?, event: (String) -> Unit): String {
+        val parts = ArrayList<String>()
+        if (key != null) {
+            main.post {
+                apiKey = key
+                autoPrice = true
+                saveSettings()
+                refreshPrice()
+            }
+            diag.add("Tankerkönig-Schlüssel vom Handy übernommen (${ApiKeyFile.masked(key)})")
+            event("Tankerkönig-Schlüssel ${ApiKeyFile.masked(key)} übernommen")
+            parts += "✅ Tankerkönig-Schlüssel ${ApiKeyFile.masked(key)} übernommen."
+        }
+        if (tg != null) {
+            telegram.token = tg
+            diag.add("Telegram-Token vom Handy übernommen (${BotTokenFile.masked(tg)})")
+            val user = telegram.botUsername()
+            if (user == null) {
+                parts += "⚠️ Bot-Token gespeichert, aber Telegram hat nicht geantwortet. Hat die OttoScreen Internet? " +
+                    "Sonst später in der App ⚙ → „Chat verbinden“."
+            } else {
+                parts += "✅ Bot @$user gespeichert.<br><br>Jetzt <a href=\"https://t.me/$user?start=obd\"><b>den Bot in Telegram öffnen</b></a> " +
+                    "und auf <b>Starten</b> tippen. Die OttoScreen verbindet sich dann von selbst und schickt eine Testnachricht."
+                event("Bot @$user gespeichert – jetzt in Telegram auf Starten tippen")
+                Thread {
+                    repeat(36) {
+                        if (telegram.chatId.isNotBlank() && telegram.enabled) return@Thread
+                        Thread.sleep(5000)
+                        val msg = connectTelegramBlocking()
+                        if (msg.startsWith("Chat mit")) {
+                            event(msg)
+                            return@Thread
+                        }
+                    }
+                }.start()
+            }
+        }
+        if (parts.isEmpty()) {
+            parts += "Nichts Gültiges erkannt. Bot-Token sehen so aus: 123456789:AA… · Tankerkönig-Schlüssel: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+        }
+        return parts.joinToString("<br><br>")
+    }
+
     /** A warning to Telegram, the same text at most every 30 minutes. */
     private fun telegramWarning(text: String) {
         if (!telegram.sendWarnings || isDemo) return

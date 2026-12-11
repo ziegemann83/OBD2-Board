@@ -218,4 +218,19 @@ class Telegram(private val prefs: SharedPreferences, filesDir: File, private val
         }
         throw IOException("Noch keine Nachricht an den Bot – erst in Telegram /start an den Bot schicken")
     }
+
+    /** The bot's @username (for the t.me link), or null. */
+    fun botUsername(): String? = try {
+        val c = api("getMe").openConnection() as HttpURLConnection
+        c.connectTimeout = 10000
+        c.readTimeout = 10000
+        try {
+            if (c.responseCode != 200) null
+            else JSONObject(c.inputStream.use { String(it.readBytes()) }).optJSONObject("result")?.optString("username")?.ifBlank { null }
+        } finally {
+            c.disconnect()
+        }
+    } catch (e: Exception) {
+        null
+    }
 }

@@ -1879,6 +1879,19 @@ class MainActivity : Activity(), EngineListener {
                 }
             }
         })
+        box.addView(Button(this).apply {
+            text = "Mit dem Handy einrichten (QR-Code)"
+            isAllCaps = false
+            setOnClickListener {
+                showPhoneSetup { msg ->
+                    tgOn.isChecked = tg.enabled
+                    tgStatus.text = telegramStatus()
+                    key.setText(engine.apiKey)
+                    if (engine.autoPrice) auto.isChecked = true
+                    toast(msg)
+                }
+            }
+        })
         val tgTrips = check("Zusammenfassung nach jeder Fahrt", tg.sendTrips)
         val tgWarn = check("Warnungen, neue Fehler, Preisalarm", tg.sendWarnings)
         val tgDiag = check("Diagnose-Protokoll nach jeder Fahrt (als Datei)", tg.sendDiag)
@@ -2833,4 +2846,41 @@ class MainActivity : Activity(), EngineListener {
             else -> "Bot ${BotTokenFile.masked(tg.token)} verbunden" + (if (p > 0) " · $p Nachricht(en) warten auf Internet" else "")
         }
     }
+
+    /** Shows a QR code; the phone opens a page to paste the Telegram token and the Tankerkönig key. */
+    private fun showPhoneSetup(changed: (String) -> Unit) {
+        val url = engine.startPhoneSetup(changed)
+        if (url == null) {
+            AlertDialog.Builder(this)
+                .setTitle("Kein WLAN")
+                .setMessage("Die OttoScreen ist in keinem WLAN. Verbinde sie mit dem Hotspot deines Handys oder deinem WLAN und versuch es dann noch einmal.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        val d = resources.displayMetrics.density
+        val size = (260 * d).toInt()
+        val matrix = com.google.zxing.qrcode.QRCodeWriter().encode(url, com.google.zxing.BarcodeFormat.QR_CODE, size, size,
+            mapOf(com.google.zxing.EncodeHintType.MARGIN to 1))
+        val px = IntArray(size * size) { i -> if (matrix.get(i % size, i / size)) android.graphics.Color.BLACK else android.graphics.Color.WHITE }
+        val bmp = android.graphics.Bitmap.createBitmap(px, size, size, android.graphics.Bitmap.Config.ARGB_8888)
+        val v = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER_HORIZONTAL
+            setPadding((16 * d).toInt(), (8 * d).toInt(), (16 * d).toInt(), 0)
+            addView(android.widget.ImageView(this@MainActivity).apply { setImageBitmap(bmp) }, LinearLayout.LayoutParams(size, size))
+            addView(TextView(this@MainActivity).apply {
+                setTextColor(Theme.MUTED)
+                setPadding(0, (10 * d).toInt(), 0, 0)
+                text = "Mit der Handy-Kamera scannen. Das Handy muss im selben WLAN sein – beim Handy-Hotspot ist es das automatisch.\n\n" +
+                    "Auf der Seite Bot-Token und/oder Tankerkönig-Schlüssel einfügen und abschicken.\n\n$url"
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Mit dem Handy einrichten")
+            .setView(ScrollView(this).apply { addView(v) })
+            .setPositiveButton("Fertig", null)
+            .setOnDismissListener { engine.stopPhoneSetup() }
+            .show()
+    }
 }
+

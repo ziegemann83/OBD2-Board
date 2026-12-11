@@ -1645,7 +1645,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         return Pair(prefs.getFloat("lat", 0f).toDouble(), prefs.getFloat("lng", 0f).toDouble())
     }
 
-    private var keyFileTried = false
+    private var keyFileTriedMs = 0L
 
     /**
      * Reads the Tankerkönig key from a file "tankerkoenig…" (txt, rtf, anything) in the backup
@@ -1828,8 +1828,10 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
 
     /** Fetches the stations nearby (also without automatic price, if a key is set). */
     fun refreshPrice() {
-        if (apiKey.isBlank() && !keyFileTried && backupFolder() != null) {
-            keyFileTried = true
+        // Retried every refresh while no key is set: offline, Drive cannot list the folder.
+        if (apiKey.isBlank() && backupFolder() != null && System.currentTimeMillis() - keyFileTriedMs > 30 * 60_000) {
+            keyFileTriedMs = System.currentTimeMillis()
+            diag.add("Suche Tankerkönig-Schlüssel im Ordner …")
             loadKeyFromFolder()
         }
         if (!autoPrice && apiKey.isBlank()) return notifySettings()

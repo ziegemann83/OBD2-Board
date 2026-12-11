@@ -134,7 +134,8 @@ class FeaturesTest {
         assertEquals(Level.ALARM, Advisor.warning(EngineSample(coolantC = 108.0, rpm = 900.0))!!.level)
         assertEquals(Level.ALARM, Advisor.warning(EngineSample(coolantC = 50.0, rpm = 3500.0))!!.level)
         assertEquals(Level.INFO, Advisor.warning(EngineSample(coolantC = 50.0, rpm = 1500.0))!!.level)
-        val lean = Advisor.warning(EngineSample(coolantC = 90.0, rpm = 900.0, stftPct = 5.0, ltftPct = 10.0, fuelStatus = 2))!!
+        assertNull(Advisor.warning(EngineSample(coolantC = 90.0, rpm = 900.0, stftPct = 5.0, ltftPct = 10.0, fuelStatus = 2)))
+        val lean = Advisor.warning(EngineSample(coolantC = 90.0, rpm = 900.0, stftPct = 5.0, ltftPct = 10.0, fuelStatus = 2), mixture = true)!!
         assertEquals(Level.WARN, lean.level)
         assertTrue(lean.text.contains("mager"))
         assertNull(Advisor.warning(EngineSample(coolantC = 90.0, rpm = 900.0, stftPct = 1.0, ltftPct = 2.0, voltage = 14.0)))

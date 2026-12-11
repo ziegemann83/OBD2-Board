@@ -1817,6 +1817,7 @@ class MainActivity : Activity(), EngineListener {
         val record = check("Fahrten aufzeichnen (Diagramme, Karte per GPS)", engine.record)
         val greet = check("Begrüßung beim Losfahren (Batterie, Reichweite, Spritpreis)", engine.greet)
         val shift = check("Schaltblitz", engine.shiftLight)
+        val mixture = check("Warnungen zu Gemisch und Lambdasonde (mager/fett) anzeigen", engine.mixtureWarnings)
         label("Schaltpunkt (U/min)")
         val shiftRpm = number(engine.shiftRpm.toString())
         label("Nachtmodus")
@@ -1991,6 +1992,7 @@ class MainActivity : Activity(), EngineListener {
                 engine.record = record.isChecked
                 engine.greet = greet.isChecked
                 engine.shiftLight = shift.isChecked
+                engine.mixtureWarnings = mixture.isChecked
                 num(shiftRpm)?.toInt()?.takeIf { it in 1500..7000 }?.let { engine.shiftRpm = it }
                 engine.nightMode = (night.checkedRadioButtonId - 2000).coerceIn(0, 2)
                 nightApplied = null

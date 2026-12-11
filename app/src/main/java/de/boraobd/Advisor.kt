@@ -35,7 +35,7 @@ object Advisor {
     private fun f(v: Double) = String.format(Locale.GERMANY, "%+.0f", v)
 
     /** Most important warning, or null. */
-    fun warning(s: EngineSample, chargeLow: Boolean = false): Advice? {
+    fun warning(s: EngineSample, chargeLow: Boolean = false, mixture: Boolean = false): Advice? {
         val rpm = s.rpm ?: 0.0
         val coolant = s.coolantC
         if (s.milOn == true) {
@@ -55,7 +55,7 @@ object Advisor {
             return Advice("Motor kalt – nicht über 3000 U/min drehen", Level.ALARM)
         }
         val closedLoop = s.fuelStatus == null || s.fuelStatus == 2
-        if (coolant != null && coolant >= 80 && rpm > 500 && closedLoop && (s.stftPct != null || s.ltftPct != null)) {
+        if (mixture && coolant != null && coolant >= 80 && rpm > 500 && closedLoop && (s.stftPct != null || s.ltftPct != null)) {
             val total = (s.stftPct ?: 0.0) + (s.ltftPct ?: 0.0)
             if (total > 12) return Advice("Gemisch mager (${f(total)} %) – Falschluft oder Lambdasonde prüfen", Level.WARN)
             if (total < -12) return Advice("Gemisch fett (${f(total)} %) – Lambdasonde oder Einspritzdüsen prüfen", Level.WARN)

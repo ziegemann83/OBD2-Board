@@ -275,6 +275,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     /** 0 = automatic (sun), 1 = always, 2 = never. */
     var nightMode = 0
     var shiftLight = false
+    /** Live warnings "Gemisch mager/fett" (lambda / mixture); off unless switched on. */
+    var mixtureWarnings = false
     var shiftRpm = 3000
     var massKg = 1330
     var adapterType = AdapterType.CLASSIC
@@ -343,6 +345,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         tankAssistKm = prefs.getInt("tankAssist", 80)
         nightMode = prefs.getInt("nightMode", 0)
         shiftLight = prefs.getBoolean("shiftLight", false)
+        mixtureWarnings = prefs.getBoolean("mixtureWarnings", false)
         shiftRpm = prefs.getInt("shiftRpm", 3000)
         massKg = prefs.getInt("massKg", 1330)
         adapterType = AdapterType.entries.getOrElse(prefs.getInt("adapterType", 0)) { AdapterType.CLASSIC }
@@ -410,6 +413,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             .putInt("tankAssist", tankAssistKm)
             .putInt("nightMode", nightMode)
             .putBoolean("shiftLight", shiftLight)
+            .putBoolean("mixtureWarnings", mixtureWarnings)
             .putInt("shiftRpm", shiftRpm)
             .putInt("massKg", massKg)
             .putInt("adapterType", adapterType.ordinal)
@@ -909,7 +913,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             tip = if (fuelCut) Advisor.tip(s, true)
             else Gears.shiftUp(gear, s.rpm, s.mapKpa, s.coolantC, Gears.table(profileIndex).size)
                 ?.let { "Tipp: in den $it. Gang schalten" } ?: Advisor.tip(s, false),
-            warning = Advisor.warning(s, chargeWatch.update(s.rpm, s.voltage, now)) ?: thermostat.advice() ?: batteryAdvice() ?: maintenanceAdviceCached(now),
+            warning = Advisor.warning(s, chargeWatch.update(s.rpm, s.voltage, now), mixtureWarnings) ?: thermostat.advice() ?: batteryAdvice() ?: maintenanceAdviceCached(now),
             gear = gear,
             ecoRatio = ecoRatio,
             ghostDeltaL = ghostDelta,

@@ -384,10 +384,20 @@ class ElmSource(
             val focus = lambdaTest && o2Pid != null
             val pids = when {
                 focus -> if (cycle % 4 == 0) arrayListOf(o2Pid!!, Pid.RPM) else arrayListOf(o2Pid!!)
-                !speedOnly || cycle % 3 == 0 -> ArrayList(fast)
-                else -> arrayListOf(Pid.SPEED)
+                speedOnly && cycle % 3 != 0 -> arrayListOf(Pid.SPEED)
+                speedOnly -> ArrayList(fast)
+                // Normal driving: every request takes about 0.21 s on the K-line, so a round is kept
+                // to three requests. Air (pressure or MAF) and rpm, which make up consumption, come
+                // every round; speed and the slow values (temperatures, trims) take turns.
+                else -> ArrayList(fast.filter { it != Pid.SPEED }).also { r ->
+                    val speedTurn = slow.isEmpty() || cycle % 2 == 0
+                    if (speedTurn) {
+                        if (Pid.SPEED in fast) r.add(Pid.SPEED)
+                    } else {
+                        r.add(slow[(cycle / 2) % slow.size])
+                    }
+                }
             }
-            if (!speedOnly && !focus && slow.isNotEmpty()) pids.add(slow[cycle % slow.size])
             var o2: Double? = null
             var answered = 0
             var noData = 0

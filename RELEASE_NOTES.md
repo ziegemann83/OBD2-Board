@@ -1,12 +1,12 @@
-# OBD2 Board 1.0.5
+# OBD2 Board 1.0.6
 
-**Neuverbinden funktioniert jetzt auch mit dem Ricokey-Adapter**
+**Schnellere und ruhigere Verbrauchsanzeige**
 
-Die Testfahrten mit 1.0.4 zeigen: Während der Fahrt gab es keinen einzigen Verbindungsabbruch
-mehr. Nach dem Abstellen klappte das Neuverbinden aber nicht – der Adapter ignoriert den Befehl,
-die Verbindung zum Steuergerät zu schließen, und meldete sofort wieder „NO DATA“.
-
-- Baut der Adapter die Verbindung nicht von selbst neu auf, setzt die App ihn jetzt komplett
-  zurück und verbindet neu (rund 4 Sekunden). So hat es bei jedem Neustart der App geklappt.
-- Bei stehendem Motor oder Zündung aus versucht die App es nach 5 erfolglosen Versuchen nur noch
-  alle 15 Sekunden statt alle 3 Sekunden.
+- **Schneller:** Laut Diagnose-Protokoll braucht jede Abfrage beim Bora etwa 0,21 Sekunden. Die App
+  fragt jetzt pro Runde nur noch drei Werte ab: Saugrohrdruck und Drehzahl, die den Verbrauch
+  bestimmen, kommen in jeder Runde. Geschwindigkeit und die langsamen Werte (Temperaturen,
+  Gemischkorrektur) wechseln sich ab. Der Verbrauch wird so etwa alle 0,65 statt alle 0,85
+  Sekunden neu berechnet.
+- **Ruhiger:** Einzelne Ausreißer, etwa beim kurzen Gasgeben, werden herausgefiltert. Die Glättung
+  richtet sich nach der Zeit (rund 1,5 Sekunden) statt nach der Zahl der Messwerte.
+- Kilometer, Liter und Kosten der Fahrt werden weiter aus den ungeglätteten Werten gezählt.

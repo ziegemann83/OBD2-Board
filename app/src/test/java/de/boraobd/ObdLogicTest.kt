@@ -83,4 +83,27 @@ class ObdLogicTest {
         repeat(3600) { trip.add(lph = 6.0, speedKmh = 100.0, dtSeconds = 1.0) }
         assertEquals(6.0, trip.averagePer100km!!, 0.01)
     }
+
+    @Test
+    fun displaySmootherIgnoresSingleSpikeAndIsTimeBased() {
+        val d = DisplaySmoother(1.5)
+        repeat(10) { d.next(6.0, 0.6) }
+        // One stale pressure value gives a single 25 l/100 km spike: barely moves the display
+        val spiked = d.next(25.0, 0.6)
+        assertTrue(spiked < 6.5)
+        // A real change gets through within a few seconds
+        var v = 0.0
+        repeat(8) { v = d.next(10.0, 0.6) }
+        assertTrue(v > 9.0)
+        // Same elapsed time, fewer samples: about the same result
+        val slow = DisplaySmoother(1.5)
+        repeat(10) { slow.next(6.0, 1.2) }
+        var w = 0.0
+        repeat(4) { w = slow.next(10.0, 1.2) }
+        val fast = DisplaySmoother(1.5)
+        repeat(20) { fast.next(6.0, 0.6) }
+        var f = 0.0
+        repeat(8) { f = fast.next(10.0, 0.6) }
+        assertEquals(f, w, 0.6)
+    }
 }

@@ -109,8 +109,8 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
     var prices = PriceHistory.deserialize(prefs.getString("prices", null))
         private set
     val hourly = HourlyPrices.deserialize(prefs.getString("pricesHourly", null))
-    private val smoothPer100 = Smoother()
-    private val smoothLph = Smoother()
+    private val smoothPer100 = DisplaySmoother()
+    private val smoothLph = DisplaySmoother()
     private var lastSampleMs = 0L
     private var lastGraphMs = 0L
     private var lastSaveMs = 0L
@@ -865,12 +865,12 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             val per100 = calc.litersPer100km(lph, s.speedKmh)
             if (per100 != null) {
                 smoothLph.reset()
-                value = smoothPer100.next(minOf(per100, 99.9))
+                value = smoothPer100.next(minOf(per100, 99.9), dt)
                 moving = true
                 graphValue = value
             } else {
                 smoothPer100.reset()
-                value = smoothLph.next(lph)
+                value = smoothLph.next(lph, dt)
             }
         }
         if (now - lastGraphMs >= 1000) {

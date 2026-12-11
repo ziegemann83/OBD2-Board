@@ -191,6 +191,35 @@ class Trip(var liters: Double = 0.0, var km: Double = 0.0) {
     }
 }
 
+/**
+ * Smoothing for the big consumption number. A median of the last three values first throws out
+ * single outliers (one stale pressure value during a quick blip of the throttle), then a
+ * time-based exponential average with [tauS] seconds keeps the display calm. Being time-based,
+ * it behaves the same whether a new value comes every 0.6 s or every 1.2 s.
+ */
+class DisplaySmoother(private val tauS: Double = 1.5) {
+    private val last = ArrayDeque<Double>()
+    private var value: Double? = null
+
+    fun next(x: Double, dtS: Double): Double {
+        last.addLast(x)
+        while (last.size > 3) last.removeFirst()
+        val m = if (last.size < 3) x else last.sorted()[1]
+        val prev = value
+        val v = if (prev == null) m else {
+            val a = 1.0 - kotlin.math.exp(-dtS.coerceIn(0.0, 10.0) / tauS)
+            prev + a * (m - prev)
+        }
+        value = v
+        return v
+    }
+
+    fun reset() {
+        last.clear()
+        value = null
+    }
+}
+
 /** Exponential smoothing so the display does not jump around. */
 class Smoother(private val alpha: Double = 0.35) {
     private var value: Double? = null

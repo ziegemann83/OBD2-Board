@@ -1696,7 +1696,19 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
      * a short message on the main thread.
      */
     /** Reads the first file in the backup folder whose name [matches]: (file name, text) or null. Blocking. */
+    /** File names seen in the folder at the last search (for the "not found" message). */
+    @Volatile private var folderNames: List<String> = emptyList()
+
+    private fun notFound(what: String): String {
+        val names = folderNames
+        return "Keine Datei „$what…“ im Ordner gefunden. " + if (names.isEmpty()) "Die App sieht den Ordner leer – " +
+            "Drive auf der OttoScreen öffnen, kurz warten (Internet nötig) und nochmal versuchen, " +
+            "oder ⚙ → Sicherung → anderen Ordner wählen und „Obd“ neu auswählen."
+        else "Die App sieht: ${names.take(12).joinToString(", ")}"
+    }
+
     private fun readFolderFile(matches: (String) -> Boolean): Pair<String, String>? {
+        folderNames = emptyList()
         val tree = backupFolder() ?: throw IllegalStateException("Erst unter „Automatische Sicherung“ einen Ordner wählen.")
         val cr = ctx.contentResolver
         val children = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(
@@ -1710,9 +1722,12 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
             ),
             null, null, null,
         )?.use { c ->
+            val seen = ArrayList<String>()
+            folderNames = seen
             while (c.moveToNext()) {
                 val name = c.getString(1) ?: continue
-                if (!matches(name)) continue
+                seen += name
+                if (!matches(name.trim())) continue
                 val doc = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
                 val text = cr.openInputStream(doc)?.use { String(it.readBytes().take(65536).toByteArray(), Charsets.ISO_8859_1) }
                     ?: continue
@@ -1733,7 +1748,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
                 val f = readFolderFile(ApiKeyFile::matches)
                 val key = f?.let { ApiKeyFile.extract(it.second) }
                 when {
-                    f == null -> "Keine Datei „tankerkoenig…“ im Ordner gefunden."
+                    f == null -> notFound("tankerkoenig")
                     key == null -> "In „${f.first}“ steht kein gültiger Schlüssel (Form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)."
                     else -> {
                         main.post {
@@ -1765,7 +1780,7 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
                 val f = readFolderFile(BotTokenFile::matches)
                 val token = f?.let { BotTokenFile.extract(it.second) }
                 when {
-                    f == null -> "Keine Datei „telegram…“ im Ordner gefunden."
+                    f == null -> notFound("telegram")
                     token == null -> "In „${f.first}“ steht kein Bot-Token (Form 123456789:AA…)."
                     else -> {
                         telegram.token = token

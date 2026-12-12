@@ -27,4 +27,22 @@ object WeatherClient {
             conn.disconnect()
         }
     }
+
+    /** Current air temperature at a rounded position, or null. */
+    fun currentTemp(lat: Double, lng: Double): Double? {
+        val url = String.format(
+            Locale.US,
+            "https://api.open-meteo.com/v1/forecast?latitude=%.1f&longitude=%.1f&current=temperature_2m&timezone=auto",
+            lat, lng,
+        )
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 15_000
+            val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+            return json.getJSONObject("current").optDouble("temperature_2m", Double.NaN).takeIf { !it.isNaN() }
+        } finally {
+            conn.disconnect()
+        }
+    }
 }

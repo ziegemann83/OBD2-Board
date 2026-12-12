@@ -46,6 +46,33 @@ class HealthTest {
     }
 
     @Test
+    fun thermostatConsidersOutsideTemperature() {
+        assertEquals(6.0, ThermostatMonitor.expectedWarmupMin(15.0), 0.01)
+        assertEquals(11.25, ThermostatMonitor.expectedWarmupMin(0.0), 0.01)
+        assertEquals(10.0, ThermostatMonitor.expectedWarmupMin(null), 0.01)
+        // 12 min warm-up: long in mild weather, fine at -5 °C
+        val mild = ThermostatMonitor().apply { outsideC = 15.0 }
+        drive(mild, 13 * 60, { 20.0 + it * (60.0 / 720) }, 60.0)
+        assertTrue(mild.verdict()!!.contains("eher lang"))
+        val frost = ThermostatMonitor().apply { outsideC = -5.0 }
+        drive(frost, 13 * 60, { 20.0 + it * (60.0 / 720) }, 60.0)
+        assertTrue(frost.verdict()!!.contains("in Ordnung"))
+        assertTrue(frost.verdict()!!.contains("-5 °C draußen"))
+    }
+
+    @Test
+    fun thermostatRunsCoolAfterTwentyMinutes() {
+        // like the Bora on 12.12.: warm, but never above 85-87 °C
+        val m = ThermostatMonitor().apply { outsideC = 5.0 }
+        drive(m, 22 * 60, { minOf(85.0, 30.0 + it * 0.08) }, 50.0)
+        assertTrue(m.runsCool)
+        assertTrue(m.verdict()!!.contains("höchstens 85 °C"))
+        val ok = ThermostatMonitor().apply { outsideC = 5.0 }
+        drive(ok, 22 * 60, { minOf(90.0, 30.0 + it * 0.08) }, 50.0)
+        assertFalse(ok.runsCool)
+    }
+
+    @Test
     fun batteryRestCrankCharge() {
         val b = BatteryMonitor()
         b.update(0.5, 0.0, 12.55) // ignition on

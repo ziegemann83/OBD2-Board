@@ -33,16 +33,26 @@ class ThermostatMonitor {
     var coolsWhileDriving = false
         private set
 
+    /** Outside temperature (internet or intake air at a cold start); null if unknown. */
+    var outsideC: Double? = null
+
+    /** Highest coolant temperature after 15 minutes of driving (the "warm" level). */
+    var lateMax: Double? = null
+        private set
+
     fun reset() {
         startCoolant = null; warmupS = null; drivingS = 0.0; maxCoolant = null
-        warm = false; coolS = 0.0; coolsWhileDriving = false
+        warm = false; coolS = 0.0; coolsWhileDriving = false; lateMax = null
     }
+
+    private fun outsideText() = outsideC?.let { " bei ${it.toInt()} °C draußen" } ?: ""
 
     fun update(dtS: Double, coolant: Double?, speedKmh: Double?, running: Boolean) {
         if (!running || coolant == null || dtS <= 0 || dtS > 10) return
         if (startCoolant == null) startCoolant = coolant
         maxCoolant = maxOf(maxCoolant ?: coolant, coolant)
         drivingS += dtS
+        if (drivingS >= 15 * 60) lateMax = maxOf(lateMax ?: coolant, coolant)
         if (!warm && coolant >= 80) {
             warm = true
             if ((startCoolant ?: 99.0) < 40) warmupS = drivingS
@@ -55,9 +65,23 @@ class ThermostatMonitor {
         }
     }
 
-    /** Cold start that has not reached 80 °C after 15 minutes of driving. */
+    /** Expected minutes from a cold start to 80 °C at this outside temperature. */
+    val expectedWarmupMin: Double get() = expectedWarmupMin(outsideC)
+
+    /** Cold start that has not reached 80 °C long after the expected warm-up time. */
     val slowWarmup: Boolean
-        get() = (startCoolant ?: 99.0) < 40 && !warm && drivingS >= 15 * 60
+        get() = (startCoolant ?: 99.0) < 40 && !warm && drivingS >= maxOf(15.0, expectedWarmupMin + 6) * 60
+
+    /**
+     * Warm, but after 20 minutes of driving still clearly below the usual ~90 °C.
+     * A working thermostat holds that level whatever the weather; only in hard frost a bit less.
+     */
+    val runsCool: Boolean
+        get() {
+            val m = lateMax ?: return false
+            val limit = if ((outsideC ?: 5.0) < -5) 83.0 else 86.0
+            return drivingS >= 20 * 60 && m < limit
+        }
 
     fun advice(): Advice? = when {
         coolsWhileDriving -> Advice("Motor kühlt bei der Fahrt aus – Thermostat prüfen", Level.WARN)
@@ -67,14 +91,24 @@ class ThermostatMonitor {
 
     /** Verdict for the vehicle check, null when this drive says nothing. */
     fun verdict(): String? = when {
-        coolsWhileDriving -> "Kühlwasser fiel bei der Fahrt unter 75 °C – Thermostat bleibt vermutlich offen."
-        slowWarmup -> "Nach 15 min Fahrt noch keine 80 °C – Thermostat bleibt vermutlich offen."
+        coolsWhileDriving -> "Kühlwasser fiel bei der Fahrt unter 75 °C${outsideText()} – Thermostat bleibt vermutlich offen."
+        slowWarmup -> "Nach ${(drivingS / 60).toInt()} min Fahrt noch keine 80 °C${outsideText()} " +
+            "(erwartet etwa ${expectedWarmupMin.toInt()} min) – Thermostat bleibt vermutlich offen."
+        runsCool -> "Nach 20 min Fahrt höchstens ${lateMax!!.toInt()} °C${outsideText()} – normal hält der Motor etwa 90 °C. " +
+            "Thermostat öffnet vermutlich zu früh oder schließt nicht ganz."
         warmupS != null -> {
             val min = warmupS!! / 60
-            if (min > 12) "Warmlauf ${f1(min)} min – eher lang (normal 5–10 min, im Winter länger)."
-            else "Warmlauf ${f1(min)} min – in Ordnung."
+            val expected = expectedWarmupMin
+            if (min > expected + 4) "Warmlauf ${f1(min)} min${outsideText()} – eher lang (erwartet etwa ${expected.toInt()} min)."
+            else "Warmlauf ${f1(min)} min${outsideText()} – in Ordnung (erwartet etwa ${expected.toInt()} min)."
         }
         else -> null
+    }
+
+    companion object {
+        /** About 6 min at 15 °C, 11 min at 0 °C, 15 min at −10 °C; 10 min if unknown. */
+        fun expectedWarmupMin(outsideC: Double?): Double =
+            outsideC?.let { (6 + (15 - it) * 0.35).coerceIn(5.0, 20.0) } ?: 10.0
     }
 }
 

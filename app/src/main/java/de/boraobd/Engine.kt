@@ -192,8 +192,36 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         prefs.edit().putFloat("speedFactor$profileIndex", 1f).remove("speedo$profileIndex").apply()
     }
 
+    /** Outside temperature for the thermostat check, with its source and time. */
+    @Volatile var outsideC: Double? = null
+        private set
+    private var outsideSrc = ""
+    private var outsideMs = 0L
+
+    private fun setOutside(t: Double, src: String) {
+        outsideC = t
+        outsideSrc = src
+        outsideMs = System.currentTimeMillis()
+        thermostat.outsideC = t
+        diag.add("Außentemperatur ${String.format(Locale.GERMANY, "%.1f", t)} °C ($src)")
+    }
+
+    /** Current temperature from the internet, at most every 30 minutes. */
+    private fun refreshOutside() {
+        if (System.currentTimeMillis() - outsideMs < 30 * 60_000 && outsideSrc == "Internet") return
+        val loc = location() ?: return
+        Thread {
+            try {
+                val t = WeatherClient.currentTemp(loc.first, loc.second) ?: return@Thread
+                main.post { setOutside(t, "Internet") }
+            } catch (_: Exception) {
+            }
+        }.start()
+    }
+
     /** Coldest temperature of the next days (for the winter start forecast), at most every 6 hours. */
     private fun refreshWeather() {
+        refreshOutside()
         if (System.currentTimeMillis() - prefs.getLong("forecastMs", 0) < 6 * 3_600_000L) return
         if (coldStart() == null) return // nothing to forecast yet
         val loc = location() ?: return
@@ -826,6 +854,13 @@ class Engine private constructor(private val ctx: Context) : ObdListener {
         }
         val running = (s.rpm ?: 0.0) >= 300
         if (!isDemo) {
+            // Without internet: the intake air of a cold engine is about the outside temperature.
+            val iat = s.iatC
+            val cool = s.coolantC
+            if (iat != null && cool != null && cool < 40 && System.currentTimeMillis() - outsideMs > 3 * 3_600_000L) {
+                setOutside(iat, "Ansaugluft beim Kaltstart")
+            }
+            thermostat.outsideC = outsideC
             thermostat.update(dt, s.coolantC, s.speedKmh, running)
             battery.update(dt, s.rpm, s.voltage)
             eco.update(dt, s.rpm, s.speedKmh, s.coolantC)
